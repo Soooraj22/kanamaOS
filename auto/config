@@ -2,6 +2,7 @@
 set -e
 
 lb config noauto \
+  --mode debian \
   --distribution trixie \
   --architectures amd64 \
   --archive-areas "main contrib non-free-firmware" \
