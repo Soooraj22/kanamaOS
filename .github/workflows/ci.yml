@@ -25,12 +25,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install live-build dependencies
+      - name: Build Kanama OS ISO (in Debian trixie container)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y live-build debootstrap squashfs-tools xorriso debian-archive-keyring python3
-      - name: Build Kanama OS ISO
-        run: bash scripts/build.sh
+          docker run --rm --privileged \
+            -v "${{ github.workspace }}:/build" \
+            -w /build \
+            debian:trixie \
+            bash -c "apt-get update && apt-get install -y live-build debootstrap squashfs-tools xorriso debian-archive-keyring python3 sudo && bash scripts/build.sh"
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
