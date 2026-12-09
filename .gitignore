@@ -1,0 +1,25 @@
+# live-build working directories and outputs
+.build/
+binary/
+cache/
+chroot/
+local/
+*.iso
+*.iso.zsync
+*.contents
+*.files
+*.packages
+build.log
+*.log
+
+# Secrets / local env
+.env
+*.key
+*.pem
+
+# Python / IDE
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+Thumbs.db

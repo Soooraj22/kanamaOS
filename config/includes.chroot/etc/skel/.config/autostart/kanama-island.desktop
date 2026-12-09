@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Dynamic Status Island
+Exec=/usr/local/bin/kanama-island gui
+Icon=kanama
+OnlyShowIn=KDE;
+X-KDE-Autostart-phase=2
+NoDisplay=true

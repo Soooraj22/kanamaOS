@@ -1,0 +1,4 @@
+// Automatic Btrfs snapshot before apt upgrades on Kanama OS
+DPkg::Pre-Invoke {
+    "if [ \"$(findmnt -n -o FSTYPE / 2>/dev/null)\" = \"btrfs\" ] && command -v timeshift >/dev/null 2>&1; then timeshift --btrfs --create --comments 'Pre-APT Auto Snapshot' || true; fi";
+};

@@ -1,0 +1,4 @@
+# Kanama OS compressed in-RAM swap (zram)
+ALGO=zstd
+PERCENT=50
+PRIORITY=100

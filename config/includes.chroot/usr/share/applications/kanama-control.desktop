@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Control Center
+Comment=Security shield, encrypted vault, smart modes, and system telemetry
+Exec=/usr/local/bin/kanama-control
+Icon=preferences-system
+Terminal=false
+Categories=System;Settings;

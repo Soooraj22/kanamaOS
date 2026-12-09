@@ -1,0 +1,6 @@
+[Libinput]
+NaturalScroll=true
+ScrollFactor=1
+
+[Mouse]
+XLbInptAccelProfileFlat=false

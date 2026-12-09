@@ -1,0 +1,11 @@
+[Unit]
+Description=Kanama TimeVault Daily Snapshot Timer
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+Unit=kanama-snapshot-timer.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Kanama OS
+Description=Clean dark boot splash for Kanama OS
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/kanama
+ScriptFile=/usr/share/plymouth/themes/kanama/kanama.script

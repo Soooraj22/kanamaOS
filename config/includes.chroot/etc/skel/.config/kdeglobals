@@ -1,0 +1,11 @@
+[General]
+ColorScheme=BreezeDark
+font=Inter,10,-1,5,400,0,0,0,0,0
+fixed=JetBrains Mono,10,-1,5,400,0,0,0,0,0
+menuFont=Inter,10,-1,5,400,0,0,0,0,0
+smallestReadableFont=Inter,8,-1,5,400,0,0,0,0,0
+toolBarFont=Inter,10,-1,5,400,0,0,0,0,0
+
+[KDE]
+LookAndFeelPackage=org.kanama.desktop
+SingleClick=false

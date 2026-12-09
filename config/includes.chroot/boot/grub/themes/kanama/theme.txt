@@ -1,0 +1,41 @@
+# Kanama OS GRUB2 Theme
+title-text: ""
+desktop-color: "#0f172a"
+terminal-border: "0"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+
++ label {
+  top = 12%
+  left = 0
+  width = 100%
+  height = 40
+  align = "center"
+  text = "Kanama OS"
+  color = "#f8fafc"
+}
+
++ boot_menu {
+  left = 20%
+  top = 26%
+  width = 60%
+  height = 48%
+  item_color = "#cbd5e1"
+  selected_item_color = "#38bdf8"
+  item_height = 32
+  item_padding = 8
+  item_spacing = 6
+  selected_item_pixmap_style = ""
+}
+
++ label {
+  top = 84%
+  left = 0
+  width = 100%
+  height = 24
+  align = "center"
+  text = "Use ↑ and ↓ keys to select, Enter to boot, 'e' to edit, 'c' for command line"
+  color = "#64748b"
+}

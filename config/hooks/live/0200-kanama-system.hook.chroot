@@ -1,0 +1,72 @@
+#!/bin/sh
+set -e
+
+# Enable Flathub for zero-terminal sandboxed apps
+if command -v flatpak >/dev/null 2>&1; then
+  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true
+fi
+
+# Enable firewall with safe defaults
+if command -v ufw >/dev/null 2>&1; then
+  ufw default deny incoming || true
+  ufw default allow outgoing || true
+  ufw --force enable || true
+fi
+
+# Ensure core desktop, power, zram, earlyoom, snapshot timer, security & hardware services are enabled
+for svc in sddm NetworkManager cups bluetooth power-profiles-daemon zramswap earlyoom apparmor systemd-resolved usbguard kanama-snapshot-timer.timer; do
+  if systemctl list-unit-files | grep -q "^${svc}"; then
+    systemctl enable "$svc" || true
+  fi
+done
+
+# Enable pre-warmed Kanama user services globally
+if command -v systemctl >/dev/null 2>&1; then
+  for usvc in kanama-daemon.service kanama-indexer.service kanama-vault-autolock.service; do
+    systemctl --global enable "$usvc" || true
+  done
+fi
+
+# Ensure Kanama binaries and helper scripts are executable
+for bin in \
+  /usr/local/bin/kanama-daemon \
+  /usr/local/bin/kanama-island \
+  /usr/local/bin/kanama-snapzones \
+  /usr/local/bin/kanama-canvas \
+  /usr/local/bin/kanama-workspace \
+  /usr/local/bin/kanama-clip \
+  /usr/local/bin/kanama-convert \
+  /usr/local/bin/kanama-capture \
+  /usr/local/bin/kanama-welcome \
+  /usr/local/bin/kanama-first-login \
+  /usr/local/bin/kanama-doctor \
+  /usr/local/bin/kanama-ai \
+  /usr/local/bin/kanama-automate \
+  /usr/local/bin/kanama-hub \
+  /usr/local/bin/kanama-mode \
+  /usr/local/bin/kanama-search \
+  /usr/local/bin/kanama-voice \
+  /usr/local/bin/kanama-captions \
+  /usr/local/bin/kanama-layout \
+  /usr/local/bin/kanama-addons \
+  /usr/local/bin/kanama-shield \
+  /usr/local/bin/kanama-vault \
+  /usr/local/bin/kanama-timevault \
+  /usr/local/bin/kanama-monitor \
+  /usr/local/bin/kanama-sandbox \
+  /usr/local/bin/kanama-updater \
+  /usr/local/bin/kanama-netguard \
+  /usr/local/bin/kanama-power \
+  /usr/local/bin/kanama-drop \
+  /usr/local/bin/kanama-gaming \
+  /usr/local/bin/kanama-control \
+  /usr/local/sbin/kanama-post-install; do
+  if [ -f "$bin" ]; then
+    chmod +x "$bin"
+  fi
+done
+
+# Enable OS-wide NetGuard tracker/malware blocking by default
+if [ -x /usr/local/bin/kanama-netguard ]; then
+  /usr/local/bin/kanama-netguard enable || true
+fi

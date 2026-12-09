@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama First Login Setup
+Comment=Applies default Kanama OS wallpaper on first login
+Exec=/usr/local/bin/kanama-first-login
+Terminal=false
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

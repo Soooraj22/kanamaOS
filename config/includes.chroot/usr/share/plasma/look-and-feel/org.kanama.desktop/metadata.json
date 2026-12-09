@@ -1,0 +1,17 @@
+{
+  "KPlugin": {
+    "Id": "org.kanama.desktop",
+    "Name": "Kanama Glass",
+    "Description": "Modern dark glass theme for Kanama OS",
+    "Authors": [
+      {
+        "Name": "Kanama OS Project"
+      }
+    ],
+    "Category": "Global Themes (Plasma)",
+    "Version": "2.0",
+    "License": "GPL-3.0+"
+  },
+  "KPackageStructure": "Plasma/LookAndFeel",
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

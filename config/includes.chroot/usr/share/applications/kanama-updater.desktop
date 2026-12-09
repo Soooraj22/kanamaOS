@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Update Center
+Comment=Unified APT, Flatpak, and firmware updater with TimeVault snapshots
+Exec=/usr/local/bin/kanama-updater gui
+Icon=system-software-update
+Terminal=false
+Categories=System;PackageManager;

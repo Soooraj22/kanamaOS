@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Spatial Hub
+Comment=Animated command, smart mode, and offline AI launcher
+Exec=/usr/local/bin/kanama-hub
+Icon=system-search
+Terminal=false
+Categories=System;Utility;

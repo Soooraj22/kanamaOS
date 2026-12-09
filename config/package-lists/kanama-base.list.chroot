@@ -1,0 +1,9 @@
+# Phase 1: Minimal base packages for a fast, verifiable bootable ISO
+systemd-sysv
+live-boot
+live-config
+live-config-systemd
+network-manager
+sudo
+curl
+vim-tiny

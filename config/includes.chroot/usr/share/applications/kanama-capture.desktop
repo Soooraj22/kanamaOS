@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Capture Studio
+Comment=Instant screenshots and 60 fps PipeWire screen recording
+Exec=/usr/local/bin/kanama-capture gui
+Icon=camera-photo
+Terminal=false
+Categories=Graphics;AudioVideo;

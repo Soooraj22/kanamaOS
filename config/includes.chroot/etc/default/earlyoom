@@ -1,0 +1,2 @@
+# Kanama OS earlyoom configuration (prevents OOM UI freezes)
+EARLYOOM_ARGS="-r 60 -m 5 -s 10 -n --avoid '(^|/)(systemd|kanama-daemon|kwin_wayland|plasmashell|Xwayland)$' --prefer '(^|/)(cc1plus|rustc|node|chromium|firefox)$'"

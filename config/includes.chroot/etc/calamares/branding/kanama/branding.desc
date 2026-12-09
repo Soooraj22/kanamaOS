@@ -1,0 +1,35 @@
+---
+componentName: kanama
+
+welcomeStyleCalamares: true
+welcomeExpandingLogo: true
+windowExpanding: normal
+windowSize: 800px,540px
+windowPlacement: center
+
+strings:
+  productName:         "Kanama OS"
+  shortProductName:    "Kanama"
+  version:             ""
+  shortVersion:        ""
+  versionedName:       "Kanama OS"
+  shortVersionedName:  "Kanama"
+  bootloaderEntryName: "Kanama OS"
+  productUrl:          "https://github.com/kanama-os"
+  supportUrl:          "https://github.com/kanama-os"
+  knownIssuesUrl:      "https://github.com/kanama-os"
+  releaseNotesUrl:     "https://github.com/kanama-os"
+
+images:
+  productLogo:         "kanama-logo.png"
+  productIcon:         "kanama-logo.png"
+  productWelcome:      "kanama-welcome.png"
+
+slideshowAPI: 2
+slideshow: "show.qml"
+
+style:
+  SidebarBackground:    "#0f172a"
+  SidebarText:          "#e2e8f0"
+  SidebarTextCurrent:   "#38bdf8"
+  SidebarBackgroundCurrent: "#1e293b"

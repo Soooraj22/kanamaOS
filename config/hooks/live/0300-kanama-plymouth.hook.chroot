@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+  if [ -d /usr/share/plymouth/themes/kanama ]; then
+    plymouth-set-default-theme -R kanama || true
+  fi
+fi

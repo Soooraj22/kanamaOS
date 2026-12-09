@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Welcome
+Comment=First-boot onboarding wizard for Kanama OS
+Exec=/usr/local/bin/kanama-welcome
+Icon=start-here-kde
+Terminal=false
+X-GNOME-Autostart-enabled=true

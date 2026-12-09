@@ -1,0 +1,16 @@
+[Unit]
+Description=Kanama OS Background Search & RAG Indexer
+After=kanama-daemon.service
+Wants=kanama-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kanama-search watch
+Restart=on-failure
+RestartSec=10
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=25%
+
+[Install]
+WantedBy=default.target

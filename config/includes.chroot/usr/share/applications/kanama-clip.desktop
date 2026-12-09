@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Clipboard Vault
+Comment=Visual frosted-glass clipboard timeline and pinned snippets
+Exec=/usr/local/bin/kanama-clip gui
+Icon=edit-paste
+Terminal=false
+Categories=Utility;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Workspace Canvas
+Comment=Universal multi-tab and split-pane workspace
+Exec=/usr/local/bin/kanama-canvas gui
+Icon=view-split-left-right
+Terminal=false
+Categories=Utility;Development;

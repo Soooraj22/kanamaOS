@@ -1,0 +1,9 @@
+[Unit]
+Description=Kanama TimeVault Scheduled System Snapshot
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kanama-timevault create --auto --label scheduled
+Nice=15
+IOSchedulingClass=idle

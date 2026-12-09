@@ -1,0 +1,9 @@
+* text=auto
+
+# Enforce LF line endings for Linux build scripts and hooks
+*.sh text eol=lf
+*.hook.chroot text eol=lf
+*.hook.binary text eol=lf
+auto/config text eol=lf
+auto/build text eol=lf
+auto/clean text eol=lf

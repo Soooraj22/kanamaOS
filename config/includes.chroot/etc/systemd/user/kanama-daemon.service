@@ -1,0 +1,16 @@
+[Unit]
+Description=Kanama OS Pre-Warmed Resident Daemon
+Documentation=man:kanama-daemon(1)
+After=graphical-session-pre.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kanama-daemon serve
+Restart=always
+RestartSec=1
+Nice=-5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

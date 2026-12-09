@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Task & Resource Studio
+Comment=Live CPU, GPU, RAM, ZRAM, process, and startup manager
+Exec=/usr/local/bin/kanama-monitor gui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

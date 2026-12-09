@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama Welcome
+Comment=Personalize Kanama OS, install apps, and connect your phone
+Exec=/usr/local/bin/kanama-welcome --force
+Icon=start-here-kde
+Terminal=false
+Categories=System;Settings;

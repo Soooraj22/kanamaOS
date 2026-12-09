@@ -1,0 +1,5 @@
+[services][kanama-hub.desktop]
+_launch=Alt+Space,none,Kanama Spatial Hub
+
+[services][kanama-clip.desktop]
+_launch=Meta+V,none,Kanama Clipboard Vault

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+cat > /etc/os-release <<'EOF'
+PRETTY_NAME="Kanama OS"
+NAME="Kanama OS"
+ID=kanama
+ID_LIKE=debian
+HOME_URL="https://github.com/kanama-os"
+EOF
+
+echo "Kanama OS \n \l" > /etc/issue
+echo "Kanama OS" > /etc/issue.net

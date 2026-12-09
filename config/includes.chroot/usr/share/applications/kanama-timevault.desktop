@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kanama TimeVault
+Comment=Visual Btrfs and Timeshift system snapshot timeline
+Exec=/usr/local/bin/kanama-timevault gui
+Icon=document-revert
+Terminal=false
+Categories=System;

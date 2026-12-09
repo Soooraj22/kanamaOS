@@ -1,0 +1,12 @@
+[Unit]
+Description=Kanama Vault Auto-Lock Watcher
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kanama-vault autolock-watch
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,41 @@
+# Phase 2: Modern KDE Plasma 6 (Wayland) Desktop, PipeWire Audio, Flatpak Store, Fonts
+
+# Core Desktop & Display Manager
+kde-plasma-desktop
+sddm
+sddm-theme-breeze
+kwin-wayland
+plasma-workspace-wayland
+
+# Essential KDE UX & Hardware Integration
+plasma-nm
+plasma-pa
+kscreen
+bluedevil
+kdeconnect
+dolphin
+konsole
+kate
+ark
+spectacle
+okular
+gwenview
+kcalc
+
+# Modern Audio Stack
+pipewire-audio
+
+# Sandboxed App Store (Zero-Terminal Apps)
+flatpak
+plasma-discover
+plasma-discover-backend-flatpak
+
+# Boot Splash
+plymouth
+plymouth-themes
+
+# Modern Typography
+fonts-inter
+fonts-noto-core
+fonts-noto-color-emoji
+fonts-jetbrains-mono

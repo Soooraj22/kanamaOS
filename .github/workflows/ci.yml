@@ -1,0 +1,38 @@
+name: Kanama OS CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  validate-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate configs, scripts, shebangs, and LF line endings
+        run: python3 scripts/validate.py
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  build-iso:
+    if: github.event_name == 'workflow_dispatch'
+    needs: validate-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install live-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y live-build debootstrap squashfs-tools xorriso python3
+      - name: Build Kanama OS ISO
+        run: ./scripts/build.sh
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kanama-os-iso
+          path: kanama-os-*.iso
