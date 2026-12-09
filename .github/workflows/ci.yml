@@ -36,3 +36,4 @@ jobs:
         with:
           name: kanama-os-iso
           path: "*.iso"
+          if-no-files-found: error

@@ -1,4 +1,4 @@
-#!/bin/sh
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
 
 lb build noauto "${@}" 2>&1 | tee build.log
