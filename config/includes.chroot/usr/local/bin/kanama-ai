@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Kanama Copilot (kanama-ai): hardware-auto-tuned local AI, streaming, Private RAG, and deterministic fallback."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    collect_snapshot,
+    load_json,
+    read_gpu_info,
+    read_memory_info,
+    run_cmd,
+    save_json_atomic,
+    user_cache_dir,
+)
+
+OLLAMA_BASE = os.environ.get("KANAMA_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+LLAMACPP_BASE = os.environ.get("KANAMA_LLAMACPP_URL", "http://127.0.0.1:8080").rstrip("/")
+KEEP_ALIVE = "30m"
+
+_INTENT_RULES: list[tuple[re.Pattern[str], str, list[str], bool]] = [
+    (re.compile(r"\b(focus|dnd|do not disturb)\b", re.I), "Switch to Focus Mode (enables Do Not Disturb)", ["kanama-mode", "focus"], True),
+    (re.compile(r"\b(performance|game mode|boost)\b", re.I), "Switch to Performance Mode", ["kanama-mode", "performance"], True),
+    (re.compile(r"\b(battery|power saver|powersave)\b", re.I), "Switch to Battery Saver Mode", ["kanama-mode", "powersave"], True),
+    (re.compile(r"\b(security|shield|audit)\b", re.I), "Run Kanama Shield 12-point security audit", ["kanama-shield", "audit"], False),
+    (re.compile(r"\b(diagnose|doctor|health|check system)\b", re.I), "Run Kanama Doctor system diagnostics", ["kanama-doctor", "--json"], False),
+    (re.compile(r"\b(snapshot|backup|timevault)\b", re.I), "Create a TimeVault system snapshot", ["kanama-timevault", "create", "--label", "ai-checkpoint"], True),
+]
+
+
+def select_optimal_model(
+    *,
+    ram_mb: float | None = None,
+    vram_mb: float | None = None,
+) -> dict[str, Any]:
+    """Select the fastest responsive local model based on available RAM and GPU VRAM."""
+    if ram_mb is None:
+        ram_mb = float(read_memory_info().get("total_mb", 0.0))
+    if vram_mb is None:
+        gpus = read_gpu_info()
+        vram_mb = max((float(g.get("vram_total_mb") or 0.0) for g in gpus), default=0.0)
+
+    if vram_mb >= 10000:
+        model, tier = "qwen2.5:14b", "gpu-high"
+    elif vram_mb >= 5500:
+        model, tier = "qwen2.5:7b", "gpu-mid"
+    elif ram_mb >= 14000:
+        model, tier = "qwen2.5:3b", "cpu-high-ram"
+    else:
+        model, tier = "llama3.2:1b", "cpu-compact"
+
+    return {
+        "model": os.environ.get("KANAMA_AI_MODEL", model),
+        "tier": tier,
+        "ram_mb": round(ram_mb, 1),
+        "vram_mb": round(vram_mb, 1),
+        "keep_alive": KEEP_ALIVE,
+    }
+
+
+def retrieve_rag_context(
+    query: str,
+    *,
+    limit: int = 4,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve Private Document RAG chunks from search.db if indexed."""
+    path = db_path or (user_cache_dir() / "search.db")
+    if not path.is_file():
+        return []
+    tokens = [re.sub(r"[^\w.-]", "", t) for t in query.strip().split()]
+    tokens = [t for t in tokens if len(t) >= 2]
+    if not tokens:
+        return []
+    fts_q = " OR ".join(f"{t}*" for t in tokens[:6])
+    try:
+        conn = sqlite3.connect(str(path))
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT path, title, content FROM rag_fts WHERE rag_fts MATCH ? ORDER BY bm25(rag_fts) LIMIT ?",
+            (fts_q, limit),
+        ).fetchall()
+        conn.close()
+        return [{"path": r["path"], "title": r["title"], "content": r["content"]} for r in rows]
+    except sqlite3.Error:
+        return []
+
+
+def detect_os_intent(prompt: str) -> dict[str, Any] | None:
+    """Detect safe OS agent actions (marking state-changing actions for confirmation)."""
+    for pattern, desc, cmd, mutating in _INTENT_RULES:
+        if pattern.search(prompt):
+            return {
+                "description": desc,
+                "cmd": cmd,
+                "requires_confirmation": mutating,
+            }
+    return None
+
+
+def deterministic_fallback(
+    prompt: str,
+    *,
+    rag_chunks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Zero-latency deterministic engine for math, telemetry, RAG, and OS intents."""
+    q = prompt.strip()
+
+    # 1. Safe arithmetic check
+    if re.fullmatch(r"[\d\s+\-*/().%]+", q) and any(op in q for op in "+-*/%"):
+        try:
+            val = eval(q, {"__builtins__": {}}, {})  # validated strictly numeric/operator chars
+            return {"reply": f"= {val}", "source": "deterministic-math", "intent": None}
+        except Exception:
+            pass
+
+    # 2. Telemetry / system diagnostics
+    if re.search(r"\b(ram|memory|cpu|disk|battery|temp|thermal|status)\b", q, re.I):
+        snap = collect_snapshot(top_n=3)
+        mem = snap.get("memory", {})
+        disk = snap.get("disk_usage", {})
+        bats = snap.get("batteries", [])
+        bat_txt = f", Battery: {bats[0]['capacity_percent']}% ({bats[0]['status']})" if bats else ""
+        reply = (
+            f"System Telemetry — RAM: {mem.get('used_mb', 0):.0f}/{mem.get('total_mb', 0):.0f} MB "
+            f"({mem.get('percent', 0)}%), Disk Free: {disk.get('free_gb', 0)} GB{bat_txt}."
+        )
+        return {"reply": reply, "source": "deterministic-telemetry", "intent": detect_os_intent(q)}
+
+    # 3. Private Document RAG
+    chunks = rag_chunks if rag_chunks is not None else retrieve_rag_context(q)
+    if chunks:
+        citations = "\n".join(f"- [{c['title']}] {c['content'][:220]}..." for c in chunks[:3])
+        return {
+            "reply": f"Offline Document Match (Private RAG):\n{citations}",
+            "source": "deterministic-rag",
+            "intent": detect_os_intent(q),
+        }
+
+    # 4. Safe OS Agent intent
+    intent = detect_os_intent(q)
+    if intent:
+        confirm_note = " (confirmation required before execution)" if intent["requires_confirmation"] else ""
+        return {
+            "reply": f"Suggested OS Action{confirm_note}: {intent['description']} -> `{' '.join(intent['cmd'])}`",
+            "source": "deterministic-intent",
+            "intent": intent,
+        }
+
+    return {
+        "reply": (
+            "Kanama Copilot (Offline Ready): Local LLM server is not running yet. "
+            "Start Ollama or llama.cpp for generative chat, or ask about system health, math, or local documents."
+        ),
+        "source": "deterministic-default",
+        "intent": None,
+    }
+
+
+def ask_ollama(
+    prompt: str,
+    *,
+    model: str | None = None,
+    base_url: str = OLLAMA_BASE,
+    timeout: float = 15.0,
+) -> str:
+    """Query Ollama (/api/chat or /api/generate) with keep_alive='30m'."""
+    chosen = model or select_optimal_model()["model"]
+    payload = json.dumps(
+        {
+            "model": chosen,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "keep_alive": KEEP_ALIVE,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, dict):
+        if "response" in data:
+            return str(data["response"])
+        msg = data.get("message")
+        if isinstance(msg, dict) and "content" in msg:
+            return str(msg["content"])
+    return ""
+
+
+def stream_chat(
+    messages: list[dict[str, str]],
+    *,
+    model: str | None = None,
+    backend: str = "auto",
+    on_token: Callable[[str], None] | None = None,
+    timeout: float = 20.0,
+) -> Iterator[str]:
+    """Stream tokens from Ollama (/api/chat) or llama.cpp (/v1/chat/completions)."""
+    chosen = model or select_optimal_model()["model"]
+
+    if backend in ("auto", "ollama"):
+        try:
+            payload = json.dumps(
+                {
+                    "model": chosen,
+                    "messages": messages,
+                    "stream": True,
+                    "keep_alive": KEEP_ALIVE,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{OLLAMA_BASE}/api/chat",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    token = ""
+                    if isinstance(obj.get("message"), dict):
+                        token = str(obj["message"].get("content", ""))
+                    elif "response" in obj:
+                        token = str(obj["response"])
+                    if token:
+                        if on_token:
+                            on_token(token)
+                        yield token
+            return
+        except (urllib.error.URLError, OSError, ValueError):
+            if backend == "ollama":
+                raise
+
+    if backend in ("auto", "llamacpp"):
+        payload = json.dumps(
+            {
+                "model": chosen,
+                "messages": messages,
+                "stream": True,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{LLAMACPP_BASE}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                obj = json.loads(body)
+                choices = obj.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    token = str(delta.get("content", ""))
+                    if token:
+                        if on_token:
+                            on_token(token)
+                        yield token
+
+
+def ask_copilot(
+    prompt: str,
+    *,
+    use_rag: bool = True,
+    backend: str = "auto",
+    execute_confirmed: bool = False,
+) -> dict[str, Any]:
+    """Full Copilot pipeline: RAG injection -> streaming LLM -> deterministic fallback."""
+    rag = retrieve_rag_context(prompt) if use_rag else []
+    intent = detect_os_intent(prompt)
+
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": "You are Kanama Copilot, a fast, privacy-first desktop OS assistant."}
+    ]
+    if rag:
+        ctx = "\n\n".join(f"[{c['title']}]: {c['content']}" for c in rag)
+        messages.append({"role": "system", "content": f"Relevant private documents:\n{ctx}"})
+    messages.append({"role": "user", "content": prompt})
+
+    tokens: list[str] = []
+    source = "llm"
+    try:
+        for tok in stream_chat(messages, backend=backend):
+            tokens.append(tok)
+        reply = "".join(tokens).strip()
+        if not reply:
+            raise RuntimeError("empty LLM reply")
+    except Exception:
+        fb = deterministic_fallback(prompt, rag_chunks=rag)
+        reply = fb["reply"]
+        source = fb["source"]
+
+    executed = None
+    if intent and (not intent["requires_confirmation"] or execute_confirmed):
+        res = run_cmd(intent["cmd"], timeout=10.0)
+        executed = res.to_dict()
+
+    hist_path = user_cache_dir() / "ai-history.json"
+    history = load_json(hist_path, default=[])
+    if not isinstance(history, list):
+        history = []
+    history.append({"prompt": prompt, "reply": reply, "source": source})
+    save_json_atomic(hist_path, history[-50:])
+
+    return {
+        "reply": reply,
+        "source": source,
+        "model": select_optimal_model(),
+        "rag_hits": len(rag),
+        "intent": intent,
+        "executed": executed,
+    }
+
+
+def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] not in ("ask", "model-info", "rag", "clear-history", "-h", "--help"):
+        res = ask_copilot(" ".join(sys.argv[1:]))
+        print(res["reply"])
+        return 0
+
+    parser = argparse.ArgumentParser(description="Kanama Copilot (kanama-ai).")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_ask = sub.add_parser("ask", help="Ask Kanama Copilot")
+    p_ask.add_argument("prompt")
+    p_ask.add_argument("--no-rag", action="store_true")
+    p_ask.add_argument("--backend", default="auto", choices=["auto", "ollama", "llamacpp"])
+    p_ask.add_argument("--yes", action="store_true", help="Confirm state-changing OS agent actions")
+    p_ask.add_argument("--json", action="store_true")
+
+    sub.add_parser("model-info", help="Show hardware-selected local model profile")
+
+    p_rag = sub.add_parser("rag", help="Inspect Private RAG context for a query")
+    p_rag.add_argument("query")
+
+    sub.add_parser("clear-history", help="Clear saved chat history")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "model-info"
+
+    if cmd == "ask":
+        res = ask_copilot(
+            args.prompt,
+            use_rag=not args.no_rag,
+            backend=args.backend,
+            execute_confirmed=args.yes,
+        )
+        print(json.dumps(res, indent=2) if args.json else res["reply"])
+        return 0
+    if cmd == "rag":
+        print(json.dumps(retrieve_rag_context(args.query), indent=2))
+        return 0
+    if cmd == "clear-history":
+        save_json_atomic(user_cache_dir() / "ai-history.json", [])
+        print(json.dumps({"cleared": True}))
+        return 0
+
+    print(json.dumps(select_optimal_model(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

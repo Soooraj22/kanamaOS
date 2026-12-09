@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Kanama Canvas: universal multi-tab, split-pane workspace canvas with named project save/restore."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    ensure_dir,
+    load_json,
+    save_json_atomic,
+    user_config_dir,
+)
+
+TAB_KINDS = ("terminal", "web", "files", "preview", "copilot")
+_SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def projects_dir() -> Path:
+    return ensure_dir(user_config_dir() / "canvas-projects")
+
+
+def project_path(name: str) -> Path:
+    slug = _SAFE_NAME_RE.sub("-", name.strip()).strip("-") or "default"
+    return projects_dir() / f"{slug}.json"
+
+
+def _new_tab(kind: str, title: str, target: str) -> dict[str, Any]:
+    if kind not in TAB_KINDS:
+        raise ValueError(f"Unsupported tab kind: {kind}")
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "kind": kind,
+        "title": title,
+        "target": target,
+    }
+
+
+def create_project(name: str) -> dict[str, Any]:
+    """Create and persist a new multi-tab workspace project."""
+    pane_id = "pane-main"
+    project = {
+        "name": name.strip() or "default",
+        "layout": {
+            "type": "pane",
+            "id": pane_id,
+            "active_tab": 0,
+            "tabs": [
+                _new_tab("terminal", "Shell", str(Path.home())),
+                _new_tab("copilot", "Kanama Copilot", "kanama-ai"),
+            ],
+        },
+    }
+    save_json_atomic(project_path(name), project)
+    return project
+
+
+def load_project(name: str) -> dict[str, Any]:
+    path = project_path(name)
+    data = load_json(path, default=None)
+    if not isinstance(data, dict):
+        raise FileNotFoundError(f"Canvas project not found: {name}")
+    return data
+
+
+def _find_pane(node: dict[str, Any], pane_id: str) -> dict[str, Any] | None:
+    if node.get("type") == "pane":
+        return node if node.get("id") == pane_id else None
+    for child in node.get("children", []):
+        found = _find_pane(child, pane_id)
+        if found is not None:
+            return found
+    return None
+
+
+def _first_pane(node: dict[str, Any]) -> dict[str, Any] | None:
+    if node.get("type") == "pane":
+        return node
+    for child in node.get("children", []):
+        found = _first_pane(child)
+        if found is not None:
+            return found
+    return None
+
+
+def add_tab(
+    project_name: str,
+    *,
+    kind: str,
+    title: str,
+    target: str,
+    pane_id: str | None = None,
+) -> dict[str, Any]:
+    project = load_project(project_name)
+    pane = (
+        _find_pane(project["layout"], pane_id)
+        if pane_id
+        else _first_pane(project["layout"])
+    )
+    if pane is None:
+        raise ValueError(f"Pane not found: {pane_id}")
+    tab = _new_tab(kind, title, target)
+    pane.setdefault("tabs", []).append(tab)
+    pane["active_tab"] = len(pane["tabs"]) - 1
+    save_json_atomic(project_path(project_name), project)
+    return {"tab": tab, "pane_id": pane["id"], "project": project}
+
+
+def split_pane(
+    project_name: str,
+    pane_id: str,
+    *,
+    orientation: str = "horizontal",
+) -> dict[str, Any]:
+    """Split an existing pane into two side-by-side or top-bottom panes."""
+    if orientation not in ("horizontal", "vertical"):
+        raise ValueError(f"Invalid orientation: {orientation}")
+    project = load_project(project_name)
+    pane = _find_pane(project["layout"], pane_id)
+    if pane is None:
+        raise ValueError(f"Pane not found: {pane_id}")
+
+    original_tabs = list(pane.get("tabs", []))
+    left_tabs = original_tabs[:1] if original_tabs else [_new_tab("terminal", "Shell", str(Path.home()))]
+    right_tabs = original_tabs[1:] if len(original_tabs) > 1 else [_new_tab("files", "Files", str(Path.home()))]
+
+    new_pane_id = f"pane-{uuid.uuid4().hex[:6]}"
+    left_pane = {"type": "pane", "id": pane_id, "active_tab": 0, "tabs": left_tabs}
+    right_pane = {"type": "pane", "id": new_pane_id, "active_tab": 0, "tabs": right_tabs}
+
+    pane.clear()
+    pane.update(
+        {
+            "type": "split",
+            "orientation": orientation,
+            "children": [left_pane, right_pane],
+        }
+    )
+    save_json_atomic(project_path(project_name), project)
+    return {"new_pane_id": new_pane_id, "orientation": orientation, "project": project}
+
+
+def tear_out_tab(project_name: str, pane_id: str, tab_id: str) -> dict[str, Any]:
+    """Remove a tab from a pane so it can be launched in a standalone window."""
+    project = load_project(project_name)
+    pane = _find_pane(project["layout"], pane_id)
+    if pane is None:
+        raise ValueError(f"Pane not found: {pane_id}")
+    tabs = pane.get("tabs", [])
+    idx = next((i for i, t in enumerate(tabs) if t.get("id") == tab_id), None)
+    if idx is None:
+        raise ValueError(f"Tab not found: {tab_id}")
+    removed = tabs.pop(idx)
+    pane["active_tab"] = max(0, min(int(pane.get("active_tab", 0)), len(tabs) - 1))
+    save_json_atomic(project_path(project_name), project)
+    return {"torn_out": removed, "remaining_tabs": len(tabs)}
+
+
+def list_projects() -> list[str]:
+    return sorted(p.stem for p in projects_dir().glob("*.json"))
+
+
+def launch_gui(project_name: str = "default") -> int:
+    try:
+        from PyQt6.QtCore import Qt  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QLabel,
+            QMainWindow,
+            QSplitter,
+            QTabWidget,
+            QTextEdit,
+            QToolBar,
+        )
+    except ImportError:
+        proj = load_project(project_name) if project_path(project_name).is_file() else create_project(project_name)
+        print(json.dumps(proj, indent=2))
+        return 0
+
+    proj = load_project(project_name) if project_path(project_name).is_file() else create_project(project_name)
+    app = QApplication(sys.argv)
+    win = QMainWindow()
+    win.setWindowTitle(f"Kanama Canvas — {proj['name']}")
+    win.resize(1100, 720)
+
+    toolbar = QToolBar("Canvas")
+    win.addToolBar(toolbar)
+    toolbar.addWidget(QLabel(f"  Project: {proj['name']}  "))
+
+    def _build_widget(node: dict[str, Any]):
+        if node.get("type") == "split":
+            orient = Qt.Orientation.Horizontal if node.get("orientation") == "horizontal" else Qt.Orientation.Vertical
+            splitter = QSplitter(orient)
+            for child in node.get("children", []):
+                splitter.addWidget(_build_widget(child))
+            return splitter
+        tabs = QTabWidget()
+        tabs.setTabsClosable(True)
+        for tab in node.get("tabs", []):
+            editor = QTextEdit()
+            editor.setPlainText(f"[{tab['kind'].upper()}] {tab['title']}\nTarget: {tab['target']}")
+            tabs.addTab(editor, tab["title"])
+        return tabs
+
+    win.setCentralWidget(_build_widget(proj["layout"]))
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Universal Multi-Tab Workspace Canvas.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_new = sub.add_parser("new", help="Create a named workspace project")
+    p_new.add_argument("project")
+
+    p_add = sub.add_parser("add-tab", help="Add a tab to a project pane")
+    p_add.add_argument("project")
+    p_add.add_argument("--kind", choices=list(TAB_KINDS), required=True)
+    p_add.add_argument("--title", required=True)
+    p_add.add_argument("--target", default="")
+    p_add.add_argument("--pane", default=None)
+
+    p_split = sub.add_parser("split", help="Split a pane horizontally or vertically")
+    p_split.add_argument("project")
+    p_split.add_argument("pane_id")
+    p_split.add_argument("--orientation", choices=["horizontal", "vertical"], default="horizontal")
+
+    p_tear = sub.add_parser("tear-out", help="Tear out a tab into a standalone window")
+    p_tear.add_argument("project")
+    p_tear.add_argument("pane_id")
+    p_tear.add_argument("tab_id")
+
+    sub.add_parser("list", help="List saved Canvas projects")
+    p_show = sub.add_parser("show", help="Show project layout JSON")
+    p_show.add_argument("project")
+
+    p_gui = sub.add_parser("gui", help="Open Kanama Canvas GUI")
+    p_gui.add_argument("project", nargs="?", default="default")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "list"
+
+    if cmd == "gui":
+        return launch_gui(args.project)
+    if cmd == "new":
+        print(json.dumps(create_project(args.project), indent=2))
+        return 0
+    if cmd == "add-tab":
+        res = add_tab(args.project, kind=args.kind, title=args.title, target=args.target, pane_id=args.pane)
+        print(json.dumps(res, indent=2))
+        return 0
+    if cmd == "split":
+        print(json.dumps(split_pane(args.project, args.pane_id, orientation=args.orientation), indent=2))
+        return 0
+    if cmd == "tear-out":
+        print(json.dumps(tear_out_tab(args.project, args.pane_id, args.tab_id), indent=2))
+        return 0
+    if cmd == "show":
+        print(json.dumps(load_project(args.project), indent=2))
+        return 0
+
+    print(json.dumps({"projects": list_projects()}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

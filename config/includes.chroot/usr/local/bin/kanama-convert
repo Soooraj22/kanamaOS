@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Kanama Convert: QuickLook instant file preview and 1-click format converter."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import run_cmd, which_any  # noqa: E402
+
+IMAGE_FORMATS = {"png", "jpg", "jpeg", "webp"}
+MEDIA_FORMATS = {"mp4", "mp3", "wav", "gif"}
+CODE_EXTS = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c", ".cpp", ".h",
+    ".sh", ".json", ".yaml", ".yml", ".toml", ".qml", ".css", ".html",
+}
+
+
+def detect_kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}:
+        return "image"
+    if ext == ".pdf":
+        return "pdf"
+    if ext in {".md", ".markdown"}:
+        return "markdown"
+    if ext in CODE_EXTS:
+        return "code"
+    if ext in {".mp4", ".mkv", ".webm", ".mov", ".avi"}:
+        return "video"
+    if ext in {".mp3", ".wav", ".flac", ".ogg", ".m4a"}:
+        return "audio"
+    mime, _ = mimetypes.guess_type(str(path))
+    if mime and mime.startswith("text/"):
+        return "text"
+    return "binary"
+
+
+def quicklook_preview(path: Path, *, max_lines: int = 40) -> dict[str, Any]:
+    """Return instant QuickLook metadata and preview content for a file."""
+    if not path.is_file():
+        raise FileNotFoundError(f"File not found: {path}")
+
+    stat = path.stat()
+    kind = detect_kind(path)
+    info: dict[str, Any] = {
+        "name": path.name,
+        "path": str(path),
+        "kind": kind,
+        "size_bytes": stat.st_size,
+        "preview": "",
+    }
+
+    if kind in ("markdown", "code", "text"):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        info["line_count"] = len(lines)
+        info["preview"] = "\n".join(lines[:max_lines])
+        return info
+
+    if kind == "image":
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+
+            with Image.open(path) as img:
+                info["width"], info["height"] = img.size
+                info["format"] = img.format
+        except Exception:
+            pass
+        return info
+
+    if kind == "pdf":
+        pdftotext = which_any("pdftotext")
+        if pdftotext:
+            res = run_cmd([pdftotext, "-f", "1", "-l", "2", str(path), "-"], timeout=4.0)
+            if res.ok:
+                info["preview"] = res.stdout[:2000]
+        return info
+
+    if kind in ("video", "audio"):
+        ffprobe = which_any("ffprobe")
+        if ffprobe:
+            res = run_cmd(
+                [
+                    ffprobe,
+                    "-v",
+                    "quiet",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    str(path),
+                ],
+                timeout=4.0,
+            )
+            if res.ok and res.stdout.strip():
+                try:
+                    info["media"] = json.loads(res.stdout).get("format", {})
+                except json.JSONDecodeError:
+                    pass
+        return info
+
+    return info
+
+
+def convert_file(
+    src: Path,
+    target_fmt: str,
+    *,
+    output: Path | None = None,
+) -> dict[str, Any]:
+    """Convert an image, audio/video file, or compress a PDF."""
+    if not src.is_file():
+        raise FileNotFoundError(f"Source file not found: {src}")
+
+    fmt = target_fmt.lower().lstrip(".")
+    if fmt == "pdf-compress":
+        out = output or src.with_name(f"{src.stem}.compressed.pdf")
+        gs = which_any("gs")
+        if not gs:
+            return {"ok": False, "error": "ghostscript (gs) not installed"}
+        res = run_cmd(
+            [
+                gs,
+                "-sDEVICE=pdfwrite",
+                "-dCompatibilityLevel=1.4",
+                "-dPDFSETTINGS=/ebook",
+                "-dNOPAUSE",
+                "-dQUIET",
+                "-dBATCH",
+                f"-sOutputFile={out}",
+                str(src),
+            ],
+            timeout=60.0,
+        )
+        return {"ok": res.ok, "output": str(out), "detail": res.output}
+
+    out = output or src.with_suffix(f".{fmt}")
+
+    if fmt in IMAGE_FORMATS:
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+
+            with Image.open(src) as img:
+                save_img = img.convert("RGB") if fmt in ("jpg", "jpeg") else img
+                save_img.save(out, format="JPEG" if fmt in ("jpg", "jpeg") else fmt.upper())
+            return {"ok": True, "output": str(out), "backend": "pillow"}
+        except ImportError:
+            magick = which_any("magick", "convert")
+            if not magick:
+                return {"ok": False, "error": "neither Pillow nor ImageMagick installed"}
+            res = run_cmd([magick, str(src), str(out)], timeout=30.0)
+            return {"ok": res.ok, "output": str(out), "backend": "imagemagick", "detail": res.output}
+
+    if fmt in MEDIA_FORMATS:
+        ffmpeg = which_any("ffmpeg")
+        if not ffmpeg:
+            return {"ok": False, "error": "ffmpeg not installed"}
+        cmd = [ffmpeg, "-y", "-i", str(src)]
+        if fmt in ("mp3", "wav"):
+            cmd.extend(["-vn"])
+        cmd.append(str(out))
+        res = run_cmd(cmd, timeout=120.0)
+        return {"ok": res.ok, "output": str(out), "backend": "ffmpeg", "detail": res.output}
+
+    raise ValueError(f"Unsupported target format: {target_fmt}")
+
+
+def merge_pdfs(output_pdf: Path, inputs: list[Path]) -> dict[str, Any]:
+    """Merge multiple PDFs into a single PDF."""
+    if len(inputs) < 2:
+        raise ValueError("Provide at least 2 input PDFs to merge.")
+    for p in inputs:
+        if not p.is_file():
+            raise FileNotFoundError(f"Input PDF not found: {p}")
+
+    pdfunite = which_any("pdfunite")
+    if pdfunite:
+        res = run_cmd([pdfunite, *[str(p) for p in inputs], str(output_pdf)], timeout=60.0)
+        return {"ok": res.ok, "output": str(output_pdf), "backend": "pdfunite", "detail": res.output}
+
+    gs = which_any("gs")
+    if gs:
+        res = run_cmd(
+            [
+                gs,
+                "-dBATCH",
+                "-dNOPAUSE",
+                "-q",
+                "-sDEVICE=pdfwrite",
+                f"-sOutputFile={output_pdf}",
+                *[str(p) for p in inputs],
+            ],
+            timeout=60.0,
+        )
+        return {"ok": res.ok, "output": str(output_pdf), "backend": "gs", "detail": res.output}
+
+    return {"ok": False, "error": "pdfunite or gs not installed"}
+
+
+def launch_gui(initial_path: Path | None = None) -> int:
+    try:
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QComboBox,
+            QFileDialog,
+            QHBoxLayout,
+            QLabel,
+            QPushButton,
+            QTextEdit,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        if initial_path and initial_path.is_file():
+            print(json.dumps(quicklook_preview(initial_path), indent=2))
+        else:
+            print(json.dumps({"supported_image": sorted(IMAGE_FORMATS), "supported_media": sorted(MEDIA_FORMATS)}, indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama QuickLook & Converter")
+    win.resize(720, 520)
+
+    layout = QVBoxLayout(win)
+    title = QLabel("Kanama QuickLook & 1-Click File Converter")
+    title.setStyleSheet("font-size: 16px; font-weight: 600;")
+    layout.addWidget(title)
+
+    preview = QTextEdit()
+    preview.setReadOnly(True)
+    layout.addWidget(preview)
+
+    controls = QHBoxLayout()
+    fmt_box = QComboBox()
+    fmt_box.addItems(["png", "jpg", "webp", "mp4", "mp3", "wav", "gif", "pdf-compress"])
+    pick_btn = QPushButton("Open File…")
+    conv_btn = QPushButton("Convert")
+    controls.addWidget(pick_btn)
+    controls.addWidget(fmt_box)
+    controls.addWidget(conv_btn)
+    layout.addLayout(controls)
+
+    current_file: list[Path | None] = [initial_path]
+
+    def _load(path: Path) -> None:
+        current_file[0] = path
+        info = quicklook_preview(path)
+        preview.setPlainText(json.dumps(info, indent=2))
+
+    def _pick() -> None:
+        chosen, _ = QFileDialog.getOpenFileName(win, "Select file to preview or convert")
+        if chosen:
+            _load(Path(chosen))
+
+    def _convert() -> None:
+        if current_file[0]:
+            res = convert_file(current_file[0], fmt_box.currentText())
+            preview.setPlainText(json.dumps(res, indent=2))
+
+    pick_btn.clicked.connect(_pick)
+    conv_btn.clicked.connect(_convert)
+
+    if initial_path and initial_path.is_file():
+        _load(initial_path)
+
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS QuickLook & 1-Click File Converter.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_prev = sub.add_parser("preview", help="QuickLook file preview")
+    p_prev.add_argument("path")
+
+    p_conv = sub.add_parser("convert", help="Convert file to target format")
+    p_conv.add_argument("path")
+    p_conv.add_argument("--to", required=True, help="png|jpg|webp|mp4|mp3|wav|gif|pdf-compress")
+    p_conv.add_argument("--output", default=None)
+
+    p_merge = sub.add_parser("merge-pdf", help="Merge multiple PDF files")
+    p_merge.add_argument("output")
+    p_merge.add_argument("inputs", nargs="+")
+
+    p_gui = sub.add_parser("gui", help="Open QuickLook & Converter GUI")
+    p_gui.add_argument("path", nargs="?", default=None)
+
+    args = parser.parse_args()
+    cmd = args.cmd or "gui"
+
+    if cmd == "gui":
+        return launch_gui(Path(args.path) if getattr(args, "path", None) else None)
+    if cmd == "preview":
+        print(json.dumps(quicklook_preview(Path(args.path)), indent=2))
+        return 0
+    if cmd == "convert":
+        out = Path(args.output) if args.output else None
+        res = convert_file(Path(args.path), args.to, output=out)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "merge-pdf":
+        res = merge_pdfs(Path(args.output), [Path(p) for p in args.inputs])
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

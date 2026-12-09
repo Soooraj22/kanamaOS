@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Kanama Vault: graphical gocryptfs encrypted ~/Vault with auto-lock and KeePassXC integration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    ensure_dir,
+    run_cmd,
+    which_any,
+)
+
+
+def default_cipher_dir() -> Path:
+    return Path.home() / ".local" / "share" / "kanama-vault.cipher"
+
+
+def default_mount_dir() -> Path:
+    return Path.home() / "Vault"
+
+
+def is_unlocked(mount_dir: Path | None = None, *, proc_mounts: Path = Path("/proc/mounts")) -> bool:
+    target = str((mount_dir or default_mount_dir()).resolve())
+    if proc_mounts.is_file():
+        try:
+            text = proc_mounts.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == target:
+                    return True
+        except OSError:
+            pass
+    mp = which_any("mountpoint")
+    if mp and Path(target).is_dir():
+        return run_cmd([mp, "-q", target], timeout=2.0).ok
+    return False
+
+
+def init_vault(
+    passphrase: str,
+    *,
+    cipher_dir: Path | None = None,
+    mount_dir: Path | None = None,
+) -> dict[str, Any]:
+    if len(passphrase) < 6:
+        raise ValueError("Passphrase must be at least 6 characters.")
+    cdir = ensure_dir(cipher_dir or default_cipher_dir(), mode=0o700)
+    mdir = ensure_dir(mount_dir or default_mount_dir(), mode=0o700)
+    if (cdir / "gocryptfs.conf").is_file():
+        return {"ok": True, "already_initialized": True, "cipher_dir": str(cdir), "mount_dir": str(mdir)}
+
+    gocryptfs = which_any("gocryptfs")
+    if not gocryptfs:
+        return {"ok": False, "error": "gocryptfs not installed"}
+    res = run_cmd([gocryptfs, "-q", "-init", str(cdir)], input_text=f"{passphrase}\n", timeout=15.0)
+    return {"ok": res.ok, "cipher_dir": str(cdir), "mount_dir": str(mdir), "detail": res.output}
+
+
+def unlock_vault(
+    passphrase: str,
+    *,
+    cipher_dir: Path | None = None,
+    mount_dir: Path | None = None,
+) -> dict[str, Any]:
+    cdir = cipher_dir or default_cipher_dir()
+    mdir = ensure_dir(mount_dir or default_mount_dir(), mode=0o700)
+    if is_unlocked(mdir):
+        return {"ok": True, "unlocked": True, "already_mounted": True, "mount_dir": str(mdir)}
+    gocryptfs = which_any("gocryptfs")
+    if not gocryptfs:
+        return {"ok": False, "error": "gocryptfs not installed"}
+    res = run_cmd([gocryptfs, "-q", str(cdir), str(mdir)], input_text=f"{passphrase}\n", timeout=15.0)
+    return {"ok": res.ok, "unlocked": res.ok, "mount_dir": str(mdir), "detail": res.output}
+
+
+def lock_vault(mount_dir: Path | None = None) -> dict[str, Any]:
+    mdir = mount_dir or default_mount_dir()
+    if not is_unlocked(mdir):
+        return {"ok": True, "locked": True, "was_mounted": False}
+    fusermount = which_any("fusermount3", "fusermount")
+    if fusermount:
+        res = run_cmd([fusermount, "-u", str(mdir)], timeout=10.0)
+        return {"ok": res.ok, "locked": res.ok, "backend": Path(fusermount).name, "detail": res.output}
+    umount = which_any("umount")
+    if umount:
+        res = run_cmd([umount, str(mdir)], timeout=10.0)
+        return {"ok": res.ok, "locked": res.ok, "backend": "umount", "detail": res.output}
+    return {"ok": False, "error": "fusermount3/umount not installed"}
+
+
+def open_pass_vault(mount_dir: Path | None = None) -> dict[str, Any]:
+    mdir = mount_dir or default_mount_dir()
+    kp = which_any("keepassxc")
+    if not kp:
+        return {"ok": False, "error": "keepassxc not installed"}
+    kdbx = mdir / "KanamaPass.kdbx"
+    cmd = [kp, str(kdbx)] if kdbx.is_file() else [kp]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "launched": cmd}
+
+
+def autolock_watch() -> int:
+    """Watch D-Bus screen-lock and sleep signals and auto-lock ~/Vault."""
+    dbus_mon = which_any("dbus-monitor")
+    if not dbus_mon:
+        return 1
+    proc = subprocess.Popen(
+        [
+            dbus_mon,
+            "--session",
+            "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if "boolean true" in line.lower():
+            lock_vault()
+    return 0
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QLineEdit,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps({"unlocked": is_unlocked(), "mount_dir": str(default_mount_dir())}, indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama Vault & Pass")
+    win.resize(420, 200)
+    layout = QVBoxLayout(win)
+
+    status = QLabel(f"Vault Status: {'UNLOCKED' if is_unlocked() else 'LOCKED'}")
+    layout.addWidget(status)
+
+    pw = QLineEdit()
+    pw.setEchoMode(QLineEdit.EchoMode.Password)
+    pw.setPlaceholderText("Enter Vault passphrase…")
+    layout.addWidget(pw)
+
+    row = QHBoxLayout()
+    unlock_btn = QPushButton("Unlock")
+    lock_btn = QPushButton("Lock")
+    pass_btn = QPushButton("KeePassXC")
+    row.addWidget(unlock_btn)
+    row.addWidget(lock_btn)
+    row.addWidget(pass_btn)
+    layout.addLayout(row)
+
+    def _unlock() -> None:
+        if not (default_cipher_dir() / "gocryptfs.conf").is_file():
+            init_vault(pw.text())
+        res = unlock_vault(pw.text())
+        status.setText("Vault Status: UNLOCKED" if res.get("ok") else f"Error: {res.get('detail', res.get('error'))}")
+
+    def _lock() -> None:
+        lock_vault()
+        status.setText("Vault Status: LOCKED")
+
+    unlock_btn.clicked.connect(_unlock)
+    lock_btn.clicked.connect(_lock)
+    pass_btn.clicked.connect(lambda: open_pass_vault())
+
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama Vault encrypted folder & KeePassXC manager.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_init = sub.add_parser("init", help="Initialize encrypted ~/Vault")
+    p_init.add_argument("--passphrase", required=True)
+
+    p_unlock = sub.add_parser("unlock", help="Unlock ~/Vault")
+    p_unlock.add_argument("--passphrase", required=True)
+
+    sub.add_parser("lock", help="Lock ~/Vault")
+    sub.add_parser("status", help="Show Vault lock status")
+    sub.add_parser("pass", help="Open KeePassXC password vault")
+    sub.add_parser("autolock-watch", help="Watch screen-lock events and auto-lock Vault")
+    sub.add_parser("gui", help="Open Vault GUI")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "autolock-watch":
+        return autolock_watch()
+    if cmd == "init":
+        res = init_vault(args.passphrase)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "unlock":
+        res = unlock_vault(args.passphrase)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "lock":
+        res = lock_vault()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "pass":
+        res = open_pass_vault()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    print(
+        json.dumps(
+            {
+                "unlocked": is_unlocked(),
+                "initialized": (default_cipher_dir() / "gocryptfs.conf").is_file(),
+                "cipher_dir": str(default_cipher_dir()),
+                "mount_dir": str(default_mount_dir()),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

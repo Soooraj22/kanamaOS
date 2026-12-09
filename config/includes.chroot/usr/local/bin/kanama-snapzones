@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Kanama SnapZones: drag-and-drop magnetic split-screen zones and Smart Pair Picker."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    daemon_request,
+    run_cmd,
+    user_config_dir,
+    which_any,
+)
+
+PRESET_DEFINITIONS: dict[str, list[dict[str, Any]]] = {
+    "50_50": [
+        {"id": "left", "label": "Left Half", "rx": 0.0, "ry": 0.0, "rw": 0.5, "rh": 1.0, "opposite": "right"},
+        {"id": "right", "label": "Right Half", "rx": 0.5, "ry": 0.0, "rw": 0.5, "rh": 1.0, "opposite": "left"},
+    ],
+    "thirds": [
+        {"id": "left_third", "label": "Left Third", "rx": 0.0, "ry": 0.0, "rw": 1 / 3, "rh": 1.0, "opposite": "center_third"},
+        {"id": "center_third", "label": "Center Third", "rx": 1 / 3, "ry": 0.0, "rw": 1 / 3, "rh": 1.0, "opposite": "right_third"},
+        {"id": "right_third", "label": "Right Third", "rx": 2 / 3, "ry": 0.0, "rw": 1 / 3, "rh": 1.0, "opposite": "left_third"},
+    ],
+    "quad_2x2": [
+        {"id": "top_left", "label": "Top Left", "rx": 0.0, "ry": 0.0, "rw": 0.5, "rh": 0.5, "opposite": "top_right"},
+        {"id": "top_right", "label": "Top Right", "rx": 0.5, "ry": 0.0, "rw": 0.5, "rh": 0.5, "opposite": "top_left"},
+        {"id": "bottom_left", "label": "Bottom Left", "rx": 0.0, "ry": 0.5, "rw": 0.5, "rh": 0.5, "opposite": "bottom_right"},
+        {"id": "bottom_right", "label": "Bottom Right", "rx": 0.5, "ry": 0.5, "rw": 0.5, "rh": 0.5, "opposite": "bottom_left"},
+    ],
+    "ultrawide_25_50_25": [
+        {"id": "uw_left", "label": "Left 25%", "rx": 0.0, "ry": 0.0, "rw": 0.25, "rh": 1.0, "opposite": "uw_center"},
+        {"id": "uw_center", "label": "Center 50%", "rx": 0.25, "ry": 0.0, "rw": 0.50, "rh": 1.0, "opposite": "uw_right"},
+        {"id": "uw_right", "label": "Right 25%", "rx": 0.75, "ry": 0.0, "rw": 0.25, "rh": 1.0, "opposite": "uw_left"},
+    ],
+    "pip": [
+        {"id": "main", "label": "Main Stage", "rx": 0.0, "ry": 0.0, "rw": 1.0, "rh": 1.0, "opposite": "pip_corner"},
+        {"id": "pip_corner", "label": "Picture-in-Picture", "rx": 0.70, "ry": 0.68, "rw": 0.28, "rh": 0.28, "opposite": "main"},
+    ],
+}
+
+
+def config_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "snapzones.json",
+        defaults={"active_layout": "50_50", "gap": 8, "edge_threshold_px": 24, "shift_drag": True},
+    )
+
+
+def compute_zone_rects(
+    layout_id: str,
+    *,
+    screen_x: int = 0,
+    screen_y: int = 0,
+    screen_w: int = 1920,
+    screen_h: int = 1080,
+    gap: int = 8,
+) -> list[dict[str, Any]]:
+    """Calculate pixel-accurate rectangles with uniform gap padding for a SnapZone preset."""
+    if layout_id not in PRESET_DEFINITIONS:
+        raise ValueError(f"Unknown SnapZone layout: {layout_id}")
+    zones: list[dict[str, Any]] = []
+    for z in PRESET_DEFINITIONS[layout_id]:
+        x = screen_x + int(round(z["rx"] * screen_w)) + gap
+        y = screen_y + int(round(z["ry"] * screen_h)) + gap
+        w = int(round(z["rw"] * screen_w)) - (gap * 2)
+        h = int(round(z["rh"] * screen_h)) - (gap * 2)
+        zones.append(
+            {
+                "id": z["id"],
+                "label": z["label"],
+                "opposite": z["opposite"],
+                "x": x,
+                "y": y,
+                "width": max(100, w),
+                "height": max(100, h),
+            }
+        )
+    return zones
+
+
+def detect_zone_for_cursor(
+    cursor_x: int,
+    cursor_y: int,
+    *,
+    layout_id: str = "50_50",
+    screen_w: int = 1920,
+    screen_h: int = 1080,
+    edge_px: int = 24,
+) -> dict[str, Any] | None:
+    """Return the matching magnetic SnapZone if cursor is near a screen edge or inside a zone."""
+    zones = compute_zone_rects(layout_id, screen_w=screen_w, screen_h=screen_h, gap=0)
+    near_edge = (
+        cursor_x <= edge_px
+        or cursor_x >= screen_w - edge_px
+        or cursor_y <= edge_px
+        or cursor_y >= screen_h - edge_px
+    )
+    if not near_edge and layout_id == "50_50":
+        return None
+    for z in zones:
+        if z["x"] <= cursor_x <= z["x"] + z["width"] and z["y"] <= cursor_y <= z["y"] + z["height"]:
+            return z
+    return zones[0] if near_edge and zones else None
+
+
+def set_active_layout(layout_id: str) -> dict[str, Any]:
+    if layout_id not in PRESET_DEFINITIONS:
+        raise ValueError(f"Unknown SnapZone layout: {layout_id}")
+    cfg = config_store()
+    cfg.set("active_layout", layout_id)
+    daemon_res = daemon_request("snap.set_active", {"layout": layout_id}, timeout=0.4)
+    return {
+        "active_layout": layout_id,
+        "daemon_synced": bool(daemon_res.get("ok")),
+        "zones": compute_zone_rects(layout_id, gap=int(cfg.get("gap", 8))),
+    }
+
+
+def snap_active_window(zone_id: str, *, layout_id: str | None = None) -> dict[str, Any]:
+    cfg = config_store()
+    active_layout = layout_id or str(cfg.get("active_layout", "50_50"))
+    zones = compute_zone_rects(active_layout, gap=int(cfg.get("gap", 8)))
+    target = next((z for z in zones if z["id"] == zone_id), None)
+    if target is None:
+        raise ValueError(f"Zone '{zone_id}' not found in layout '{active_layout}'")
+
+    applied = False
+    detail = "computed (no active compositor)"
+    qdbus = which_any("qdbus6", "qdbus")
+    if qdbus:
+        js = (
+            "var w = workspace.activeWindow; "
+            f"if (w) {{ w.frameGeometry = {{x:{target['x']}, y:{target['y']}, "
+            f"width:{target['width']}, height:{target['height']}}}; }}"
+        )
+        res = run_cmd([qdbus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.run", js], timeout=2.0)
+        applied = res.ok
+        detail = "applied via KWin" if res.ok else res.output
+
+    return {"snapped": True, "applied": applied, "detail": detail, "zone": target}
+
+
+def smart_pair_candidates(zone_id: str, *, layout_id: str | None = None) -> dict[str, Any]:
+    """Return the opposite half/zone and quick-pair app candidates from kanama-daemon."""
+    cfg = config_store()
+    active_layout = layout_id or str(cfg.get("active_layout", "50_50"))
+    zones = compute_zone_rects(active_layout, gap=int(cfg.get("gap", 8)))
+    cur = next((z for z in zones if z["id"] == zone_id), zones[0])
+    opp = next((z for z in zones if z["id"] == cur["opposite"]), zones[-1])
+
+    daemon_apps = daemon_request("apps.list", {"limit": 12}, timeout=0.4)
+    apps = daemon_apps.get("apps", []) if daemon_apps.get("ok") else []
+    if not apps:
+        apps = [
+            {"id": "konsole", "name": "Konsole Terminal", "exec": "konsole"},
+            {"id": "dolphin", "name": "Dolphin Files", "exec": "dolphin"},
+            {"id": "kanama-ai", "name": "Kanama Copilot", "exec": "kanama-hub"},
+        ]
+    return {"source_zone": cur, "opposite_zone": opp, "candidates": apps}
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtCore import Qt  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(smart_pair_candidates("left"), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama SnapZones")
+    win.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+    win.resize(520, 220)
+
+    layout = QVBoxLayout(win)
+    title = QLabel("Kanama Magnetic SnapZones — Choose Layout or Smart Pair")
+    title.setStyleSheet("font-size: 15px; font-weight: 600;")
+    layout.addWidget(title)
+
+    row = QHBoxLayout()
+    for preset in PRESET_DEFINITIONS:
+        btn = QPushButton(preset.replace("_", " ").title())
+        btn.clicked.connect(lambda _checked=False, p=preset: set_active_layout(p))
+        row.addWidget(btn)
+    layout.addLayout(row)
+
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Magnetic SnapZones.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_presets = sub.add_parser("presets", help="List available SnapZone presets")
+    p_presets.add_argument("--json", action="store_true")
+
+    p_layout = sub.add_parser("layout", help="Set active SnapZone preset")
+    p_layout.add_argument("name", choices=list(PRESET_DEFINITIONS.keys()))
+    p_layout.add_argument("--json", action="store_true")
+
+    p_zones = sub.add_parser("zones", help="Compute zone rectangles for a screen")
+    p_zones.add_argument("--layout", default=None)
+    p_zones.add_argument("--width", type=int, default=1920)
+    p_zones.add_argument("--height", type=int, default=1080)
+    p_zones.add_argument("--gap", type=int, default=8)
+    p_zones.add_argument("--json", action="store_true")
+
+    p_snap = sub.add_parser("snap", help="Snap active window to a zone")
+    p_snap.add_argument("zone_id")
+    p_snap.add_argument("--layout", default=None)
+    p_snap.add_argument("--json", action="store_true")
+
+    p_pair = sub.add_parser("pair", help="Show Smart Pair Picker candidates for opposite zone")
+    p_pair.add_argument("zone_id")
+    p_pair.add_argument("--layout", default=None)
+    p_pair.add_argument("--json", action="store_true")
+
+    sub.add_parser("gui", help="Open SnapZones overlay")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "presets"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "layout":
+        res = set_active_layout(args.name)
+        print(json.dumps(res, indent=2) if args.json else f"SnapZones layout: {res['active_layout']}")
+        return 0
+    if cmd == "zones":
+        active = args.layout or str(config_store().get("active_layout", "50_50"))
+        zones = compute_zone_rects(active, screen_w=args.width, screen_h=args.height, gap=args.gap)
+        print(json.dumps(zones, indent=2))
+        return 0
+    if cmd == "snap":
+        res = snap_active_window(args.zone_id, layout_id=args.layout)
+        print(json.dumps(res, indent=2))
+        return 0
+    if cmd == "pair":
+        res = smart_pair_candidates(args.zone_id, layout_id=args.layout)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    print(json.dumps({"presets": list(PRESET_DEFINITIONS.keys())}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

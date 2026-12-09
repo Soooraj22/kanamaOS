@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Kanama Update & App Center: unified APT + Flatpak + fwupd firmware updater with TimeVault snapshot."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    run_cmd,
+    run_privileged,
+    user_config_dir,
+    which_any,
+)
+
+
+def history_store() -> KanamaConfig:
+    return KanamaConfig(user_config_dir() / "updater-history.json", defaults={"runs": []})
+
+
+def check_updates() -> dict[str, Any]:
+    """Check pending APT, Flatpak, and fwupd firmware updates."""
+    apt_updates: list[str] = []
+    apt = which_any("apt")
+    if apt:
+        res = run_cmd([apt, "list", "--upgradable"], timeout=20.0)
+        if res.ok:
+            for line in res.stdout.splitlines():
+                if "/" in line and "[upgradable" in line:
+                    apt_updates.append(line.split("/", 1)[0].strip())
+
+    flatpak_updates: list[str] = []
+    flatpak = which_any("flatpak")
+    if flatpak:
+        res = run_cmd([flatpak, "remote-ls", "--updates", "--columns=application"], timeout=20.0)
+        if res.ok:
+            flatpak_updates = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+
+    fw_updates: list[str] = []
+    fwupd = which_any("fwupdmgr")
+    if fwupd:
+        res = run_cmd([fwupd, "get-updates", "--no-unconfigured-prompt"], timeout=20.0)
+        if res.ok and "no updates" not in res.stdout.lower():
+            for line in res.stdout.splitlines():
+                if line.strip().startswith("•") or "New version" in line:
+                    fw_updates.append(line.strip())
+
+    return {
+        "apt": apt_updates,
+        "flatpak": flatpak_updates,
+        "firmware": fw_updates,
+        "total_updates": len(apt_updates) + len(flatpak_updates) + len(fw_updates),
+    }
+
+
+def apply_updates(*, skip_snapshot: bool = False) -> dict[str, Any]:
+    """Create a pre-update TimeVault snapshot, then apply APT, Flatpak, and firmware updates."""
+    snapshot_info: dict[str, Any] = {"skipped": skip_snapshot}
+    if not skip_snapshot:
+        tv = Path(__file__).resolve().parent / "kanama-timevault"
+        if tv.is_file():
+            s_res = run_cmd(
+                [sys.executable, str(tv), "create", "--auto", "--label", "pre-update"],
+                timeout=60.0,
+            )
+            snapshot_info = {"ok": s_res.ok, "detail": s_res.output}
+
+    results: dict[str, Any] = {}
+    apt_get = which_any("apt-get")
+    if apt_get:
+        r_upd = run_privileged([apt_get, "update"], timeout=120.0)
+        r_upg = run_privileged([apt_get, "upgrade", "-y"], timeout=300.0) if r_upd.ok else r_upd
+        results["apt"] = {"ok": r_upg.ok, "detail": r_upg.output[-400:]}
+
+    flatpak = which_any("flatpak")
+    if flatpak:
+        r_fp = run_cmd([flatpak, "update", "-y", "--noninteractive"], timeout=300.0)
+        results["flatpak"] = {"ok": r_fp.ok, "detail": r_fp.output[-400:]}
+
+    fwupd = which_any("fwupdmgr")
+    if fwupd:
+        r_fw = run_privileged([fwupd, "update", "-y"], timeout=180.0)
+        results["firmware"] = {"ok": r_fw.ok or "no updates" in r_fw.output.lower(), "detail": r_fw.output[-400:]}
+
+    record = {
+        "timestamp": round(time.time(), 2),
+        "snapshot": snapshot_info,
+        "results": results,
+    }
+    cfg = history_store()
+    runs = list(cfg.get("runs", []))
+    runs.insert(0, record)
+    cfg.set("runs", runs[:30])
+    return record
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QLabel,
+            QPushButton,
+            QTextEdit,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(check_updates(), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama Update & App Center")
+    win.resize(580, 420)
+    layout = QVBoxLayout(win)
+    layout.addWidget(QLabel("Kanama Update Center — APT • Flatpak • Firmware"))
+
+    out = QTextEdit()
+    out.setReadOnly(True)
+    layout.addWidget(out)
+
+    btn_chk = QPushButton("Check Updates")
+    btn_app = QPushButton("Snapshot & Install All Updates")
+    layout.addWidget(btn_chk)
+    layout.addWidget(btn_app)
+
+    btn_chk.clicked.connect(lambda: out.setPlainText(json.dumps(check_updates(), indent=2)))
+    btn_app.clicked.connect(lambda: out.setPlainText(json.dumps(apply_updates(), indent=2)))
+    out.setPlainText(json.dumps(check_updates(), indent=2))
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Unified Updater.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("check", help="Check APT, Flatpak, and firmware updates")
+    p_app = sub.add_parser("apply", help="Snapshot and apply all updates")
+    p_app.add_argument("--skip-snapshot", action="store_true")
+    sub.add_parser("history", help="Show past update runs")
+    sub.add_parser("gui", help="Open Update Center GUI")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "check"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "apply":
+        print(json.dumps(apply_updates(skip_snapshot=args.skip_snapshot), indent=2))
+        return 0
+    if cmd == "history":
+        print(json.dumps(history_store().as_dict(), indent=2))
+        return 0
+
+    print(json.dumps(check_updates(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

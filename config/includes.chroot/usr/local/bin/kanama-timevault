@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Kanama TimeVault: visual Btrfs/Timeshift snapshot timeline, diff inspection, and 1-click restore."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    run_cmd,
+    run_privileged,
+    user_config_dir,
+    which_any,
+)
+
+_TIMESHIFT_ROW_RE = re.compile(r"^\s*\d+\s+>\s+(\S+)\s+([A-Z,])\s*(.*)$")
+
+
+def timeline_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "timevault-timeline.json",
+        defaults={"snapshots": []},
+    )
+
+
+def parse_timeshift_list(output: str) -> list[dict[str, Any]]:
+    """Parse `timeshift --list` table output into structured snapshot entries."""
+    snaps: list[dict[str, Any]] = []
+    for line in output.splitlines():
+        m = _TIMESHIFT_ROW_RE.match(line)
+        if m:
+            snaps.append(
+                {
+                    "id": m.group(1).strip(),
+                    "tags": m.group(2).strip(),
+                    "label": m.group(3).strip() or "checkpoint",
+                    "backend": "timeshift",
+                }
+            )
+    return snaps
+
+
+def list_snapshots() -> list[dict[str, Any]]:
+    ts = which_any("timeshift")
+    if ts:
+        res = run_cmd([ts, "--list"], timeout=10.0)
+        if res.ok and res.stdout.strip():
+            parsed = parse_timeshift_list(res.stdout)
+            if parsed:
+                return parsed
+    snaps = timeline_store().get("snapshots", [])
+    return list(snaps) if isinstance(snaps, list) else []
+
+
+def create_snapshot(*, label: str = "manual", auto: bool = False) -> dict[str, Any]:
+    """Create a labeled Btrfs/Timeshift snapshot checkpoint."""
+    ts = which_any("timeshift")
+    snap_id = time.strftime("%Y-%m-%d_%H-%M-%S")
+    tag = "D" if auto else "O"
+    backend_ok = False
+    detail = "timeshift not installed (recorded metadata only)"
+
+    if ts:
+        res = run_privileged([ts, "--create", "--comments", label, "--tags", tag], timeout=120.0)
+        backend_ok = res.ok
+        detail = res.output or "created"
+
+    entry = {
+        "id": snap_id,
+        "label": label,
+        "tags": tag,
+        "auto": auto,
+        "created_at": round(time.time(), 2),
+        "backend": "timeshift" if ts else "metadata",
+        "backend_ok": backend_ok,
+        "detail": detail,
+    }
+    cfg = timeline_store()
+    snaps = cfg.get("snapshots", [])
+    if not isinstance(snaps, list):
+        snaps = []
+    snaps.insert(0, entry)
+    cfg.set("snapshots", snaps[:100])
+    return entry
+
+
+def diff_snapshots(snap_a: str, snap_b: str) -> dict[str, Any]:
+    """Inspect differences between two snapshot checkpoints."""
+    btrfs = which_any("btrfs")
+    if btrfs:
+        p_a = Path("/run/timeshift/backup/timeshift-btrfs/snapshots") / snap_a / "@"
+        p_b = Path("/run/timeshift/backup/timeshift-btrfs/snapshots") / snap_b / "@"
+        if p_a.is_dir() and p_b.is_dir():
+            res = run_privileged([btrfs, "subvolume", "find-new", str(p_b), "0"], timeout=30.0)
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()][:50]
+            return {"ok": res.ok, "snap_a": snap_a, "snap_b": snap_b, "changes": lines}
+
+    snaps = {s["id"]: s for s in list_snapshots() if "id" in s}
+    return {
+        "ok": True,
+        "snap_a": snaps.get(snap_a, {"id": snap_a}),
+        "snap_b": snaps.get(snap_b, {"id": snap_b}),
+        "changes": ["Btrfs subvolume mount not active in current environment; showing metadata diff."],
+    }
+
+
+def restore_snapshot(snap_id: str) -> dict[str, Any]:
+    ts = which_any("timeshift")
+    if not ts:
+        return {"ok": False, "error": "timeshift not installed"}
+    res = run_privileged([ts, "--restore", "--snapshot", snap_id, "--yes"], timeout=180.0)
+    return {"ok": res.ok, "snapshot": snap_id, "detail": res.output}
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QListWidget,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps({"snapshots": list_snapshots()}, indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama TimeVault")
+    win.resize(620, 420)
+    layout = QVBoxLayout(win)
+    layout.addWidget(QLabel("Kanama TimeVault — Visual System Timeline"))
+
+    lst = QListWidget()
+    layout.addWidget(lst)
+
+    def _reload() -> None:
+        lst.clear()
+        for s in list_snapshots():
+            lst.addItem(f"{s['id']}  [{s.get('tags', 'O')}]  {s.get('label', '')}")
+
+    row = QHBoxLayout()
+    btn_create = QPushButton("Create Checkpoint")
+    btn_restore = QPushButton("Restore Selected")
+    row.addWidget(btn_create)
+    row.addWidget(btn_restore)
+    layout.addLayout(row)
+
+    btn_create.clicked.connect(lambda: (create_snapshot(label="manual-ui"), _reload()))
+    btn_restore.clicked.connect(
+        lambda: restore_snapshot(lst.currentItem().text().split()[0]) if lst.currentItem() else None
+    )
+
+    _reload()
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama TimeVault Btrfs/Timeshift snapshot manager.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("list", help="List snapshot checkpoints")
+
+    p_cr = sub.add_parser("create", help="Create a snapshot checkpoint")
+    p_cr.add_argument("--label", default="manual")
+    p_cr.add_argument("--auto", action="store_true")
+
+    p_diff = sub.add_parser("diff", help="Compare two snapshots")
+    p_diff.add_argument("snap_a")
+    p_diff.add_argument("snap_b")
+
+    p_res = sub.add_parser("restore", help="Restore a snapshot checkpoint")
+    p_res.add_argument("snap_id")
+
+    sub.add_parser("gui", help="Open TimeVault GUI")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "list"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "create":
+        print(json.dumps(create_snapshot(label=args.label, auto=args.auto), indent=2))
+        return 0
+    if cmd == "diff":
+        print(json.dumps(diff_snapshots(args.snap_a, args.snap_b), indent=2))
+        return 0
+    if cmd == "restore":
+        res = restore_snapshot(args.snap_id)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    print(json.dumps({"snapshots": list_snapshots()}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

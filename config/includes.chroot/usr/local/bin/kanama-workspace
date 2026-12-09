@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Kanama Workspace: 1-click Smart Workspace Profiles coordinating mode, layout, security, and apps."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    run_cmd,
+    user_config_dir,
+    which_any,
+)
+
+DEFAULT_PROFILES: dict[str, dict[str, Any]] = {
+    "deep-work": {
+        "label": "Deep Work",
+        "description": "Focus mode, DND on, distraction-free dock, 50m Focus timer.",
+        "mode": "focus",
+        "dnd": True,
+        "layout": "dock",
+        "snap_layout": "50_50",
+        "netguard": "enable",
+        "focus_minutes": 50,
+        "apps": ["konsole", "kanama-canvas"],
+    },
+    "dev-studio": {
+        "label": "Dev Studio",
+        "description": "Performance power, Ultrawide 25/50/25 SnapZones, terminal & editor.",
+        "mode": "performance",
+        "dnd": False,
+        "layout": "ultrawide",
+        "snap_layout": "ultrawide_25_50_25",
+        "netguard": "enable",
+        "focus_minutes": 0,
+        "apps": ["konsole", "code", "kate", "kanama-canvas"],
+    },
+    "creator": {
+        "label": "Creator",
+        "description": "Performance power, Thirds layout, capture & creative tools.",
+        "mode": "performance",
+        "dnd": True,
+        "layout": "dock",
+        "snap_layout": "thirds",
+        "netguard": "enable",
+        "focus_minutes": 0,
+        "apps": ["kanama-capture", "kdenlive", "krita", "gimp"],
+    },
+    "gaming": {
+        "label": "Gaming",
+        "description": "Performance power, GameBoost ready, distraction-free classic bar.",
+        "mode": "performance",
+        "dnd": True,
+        "layout": "classic",
+        "snap_layout": "50_50",
+        "netguard": "enable",
+        "focus_minutes": 0,
+        "apps": ["steam", "lutris"],
+    },
+}
+
+
+def config_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "workspaces.json",
+        defaults={
+            "active_profile": "deep-work",
+            "last_activated": 0.0,
+            "profiles": DEFAULT_PROFILES,
+        },
+    )
+
+
+def _run_kanama_tool(tool_name: str, args: list[str]) -> dict[str, Any]:
+    local_bin = Path(__file__).resolve().parent / tool_name
+    exe = str(local_bin) if local_bin.is_file() else which_any(tool_name)
+    if not exe:
+        return {"tool": tool_name, "ok": False, "detail": "not installed"}
+    res = run_cmd([sys.executable, exe, *args] if exe.endswith(".py") or not exe.startswith("/usr") else [exe, *args], timeout=6.0)
+    return {"tool": tool_name, "ok": res.ok, "detail": res.output}
+
+
+def _launch_app(app_cmd: str) -> bool:
+    exe = which_any(app_cmd)
+    if not exe:
+        return False
+    try:
+        subprocess.Popen(
+            [exe],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def list_profiles() -> dict[str, Any]:
+    cfg = config_store().as_dict()
+    return {
+        "active_profile": cfg.get("active_profile", "deep-work"),
+        "profiles": cfg.get("profiles", DEFAULT_PROFILES),
+    }
+
+
+def save_profile(
+    name: str,
+    *,
+    mode: str = "balanced",
+    layout: str = "dock",
+    snap_layout: str = "50_50",
+    apps: list[str] | None = None,
+    dnd: bool = False,
+) -> dict[str, Any]:
+    cfg = config_store()
+    profiles = cfg.get("profiles", {})
+    if not isinstance(profiles, dict):
+        profiles = dict(DEFAULT_PROFILES)
+    profile = {
+        "label": name.replace("-", " ").title(),
+        "description": "Custom Kanama workspace profile.",
+        "mode": mode,
+        "dnd": dnd,
+        "layout": layout,
+        "snap_layout": snap_layout,
+        "netguard": "enable",
+        "focus_minutes": 0,
+        "apps": apps or [],
+    }
+    profiles[name] = profile
+    cfg.set("profiles", profiles)
+    return {"saved": name, "profile": profile}
+
+
+def activate_profile(name: str, *, launch_apps: bool = True) -> dict[str, Any]:
+    cfg = config_store()
+    profiles = cfg.get("profiles", DEFAULT_PROFILES)
+    if not isinstance(profiles, dict) or name not in profiles:
+        raise ValueError(f"Unknown workspace profile: {name}")
+    prof = profiles[name]
+
+    steps = [
+        _run_kanama_tool("kanama-mode", [str(prof.get("mode", "balanced"))]),
+        _run_kanama_tool("kanama-layout", ["layout", str(prof.get("layout", "dock"))]),
+        _run_kanama_tool("kanama-snapzones", ["layout", str(prof.get("snap_layout", "50_50"))]),
+    ]
+    focus_mins = int(prof.get("focus_minutes", 0))
+    if focus_mins > 0:
+        steps.append(
+            _run_kanama_tool(
+                "kanama-island",
+                ["timer", "start", str(focus_mins), "--label", str(prof.get("label", name))],
+            )
+        )
+
+    launched: list[str] = []
+    if launch_apps:
+        for app_cmd in prof.get("apps", []):
+            if _launch_app(str(app_cmd)):
+                launched.append(str(app_cmd))
+
+    cfg.update({"active_profile": name, "last_activated": round(time.time(), 2)})
+    return {
+        "active_profile": name,
+        "profile": prof,
+        "steps": steps,
+        "launched_apps": launched,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Smart Workspace Profiles.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("list", help="List workspace profiles")
+    sub.add_parser("status", help="Show active workspace profile")
+
+    p_act = sub.add_parser("activate", help="Activate a workspace profile")
+    p_act.add_argument("name")
+    p_act.add_argument("--no-launch", action="store_true", help="Do not launch workspace apps")
+
+    p_save = sub.add_parser("save", help="Save a custom workspace profile")
+    p_save.add_argument("name")
+    p_save.add_argument("--mode", default="balanced", choices=["focus", "balanced", "performance", "powersave"])
+    p_save.add_argument("--layout", default="dock", choices=["dock", "classic", "ultrawide"])
+    p_save.add_argument("--snap", default="50_50")
+    p_save.add_argument("--apps", default="", help="Comma-separated app executables")
+    p_save.add_argument("--dnd", action="store_true")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "activate":
+        res = activate_profile(args.name, launch_apps=not args.no_launch)
+        print(json.dumps(res, indent=2))
+        return 0
+    if cmd == "save":
+        apps = [a.strip() for a in args.apps.split(",") if a.strip()]
+        res = save_profile(
+            args.name,
+            mode=args.mode,
+            layout=args.layout,
+            snap_layout=args.snap,
+            apps=apps,
+            dnd=args.dnd,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    print(json.dumps(list_profiles(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

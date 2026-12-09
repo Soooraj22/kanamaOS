@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Kanama NetGuard: category-based tracker/ad/malware blocking with allowlist/denylist and atomic hosts backup."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import tempfile
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import KanamaConfig, user_config_dir  # noqa: E402
+
+BEGIN_MARKER = "# BEGIN KANAMA NETGUARD"
+END_MARKER = "# END KANAMA NETGUARD"
+
+CATEGORY_DOMAINS: dict[str, list[str]] = {
+    "trackers": [
+        "telemetry.microsoft.com",
+        "vortex.data.microsoft.com",
+        "metrics.icloud.com",
+        "app-measurement.com",
+        "analytics.google.com",
+        "pixel.facebook.com",
+        "sb.scorecardresearch.com",
+    ],
+    "ads": [
+        "doubleclick.net",
+        "googleadservices.com",
+        "googlesyndication.com",
+        "adservice.google.com",
+        "ads.yahoo.com",
+        "adnxs.com",
+    ],
+    "malware": [
+        "malware-c2.invalid",
+        "phishing-drop.invalid",
+        "cryptominer-pool.invalid",
+    ],
+    "social": [
+        "connect.facebook.net",
+        "analytics.tiktok.com",
+        "ads-api.twitter.com",
+    ],
+}
+
+_DOMAIN_RE = re.compile(r"^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$")
+
+
+def config_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "netguard.json",
+        defaults={
+            "categories": ["trackers", "ads", "malware"],
+            "allowlist": [],
+            "denylist": [],
+        },
+    )
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _strip_netguard_block(text: str) -> str:
+    out_lines: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.strip() == BEGIN_MARKER:
+            inside = True
+            continue
+        if line.strip() == END_MARKER:
+            inside = False
+            continue
+        if not inside:
+            out_lines.append(line)
+    result = "\n".join(out_lines).rstrip()
+    return (result + "\n") if result else ""
+
+
+def is_enabled(hosts_path: Path = Path("/etc/hosts")) -> bool:
+    if not hosts_path.is_file():
+        return False
+    return BEGIN_MARKER in hosts_path.read_text(encoding="utf-8", errors="replace")
+
+
+def build_block_domains(categories: list[str] | None = None) -> list[str]:
+    cfg = config_store()
+    cats = categories if categories is not None else list(cfg.get("categories", ["trackers", "ads", "malware"]))
+    allow = {d.lower() for d in cfg.get("allowlist", [])}
+    deny = [d.lower() for d in cfg.get("denylist", []) if _DOMAIN_RE.match(d)]
+
+    domains: list[str] = []
+    seen: set[str] = set()
+    for cat in cats:
+        for dom in CATEGORY_DOMAINS.get(cat, []):
+            d = dom.lower()
+            if d not in allow and d not in seen:
+                seen.add(d)
+                domains.append(d)
+    for d in deny:
+        if d not in allow and d not in seen:
+            seen.add(d)
+            domains.append(d)
+    return domains
+
+
+def enable_netguard(
+    hosts_path: Path = Path("/etc/hosts"),
+    *,
+    categories: list[str] | None = None,
+) -> int:
+    existing = hosts_path.read_text(encoding="utf-8", errors="replace") if hosts_path.is_file() else ""
+    backup = hosts_path.with_name(f"{hosts_path.name}.kanama.bak")
+    if hosts_path.is_file() and not backup.exists() and BEGIN_MARKER not in existing:
+        _atomic_write_text(backup, existing)
+
+    clean = _strip_netguard_block(existing)
+    domains = build_block_domains(categories)
+    block_lines = [BEGIN_MARKER, *[f"0.0.0.0 {d}" for d in domains], END_MARKER]
+    new_text = clean + "\n".join(block_lines) + "\n"
+    _atomic_write_text(hosts_path, new_text)
+    return len(domains)
+
+
+def disable_netguard(hosts_path: Path = Path("/etc/hosts")) -> None:
+    if not hosts_path.is_file():
+        return
+    existing = hosts_path.read_text(encoding="utf-8", errors="replace")
+    clean = _strip_netguard_block(existing)
+    _atomic_write_text(hosts_path, clean)
+
+
+def add_list_entry(list_name: str, domain: str) -> dict[str, Any]:
+    dom = domain.strip().lower()
+    if not _DOMAIN_RE.match(dom):
+        raise ValueError(f"Invalid domain: {domain}")
+    if list_name not in ("allowlist", "denylist"):
+        raise ValueError(f"Unknown list: {list_name}")
+    cfg = config_store()
+    entries = list(cfg.get(list_name, []))
+    if dom not in entries:
+        entries.append(dom)
+        cfg.set(list_name, entries)
+    return {list_name: entries}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama NetGuard category tracker & malware blocker.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_en = sub.add_parser("enable", help="Enable NetGuard blocking")
+    p_en.add_argument("--categories", default=None, help="Comma-separated: trackers,ads,malware,social")
+
+    sub.add_parser("disable", help="Disable NetGuard blocking")
+    sub.add_parser("status", help="Show NetGuard status")
+
+    p_al = sub.add_parser("allow", help="Add domain to allowlist")
+    p_al.add_argument("domain")
+
+    p_dn = sub.add_parser("deny", help="Add domain to custom denylist")
+    p_dn.add_argument("domain")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "enable":
+        cats = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
+        if cats is not None:
+            config_store().set("categories", cats)
+        count = enable_netguard(categories=cats)
+        print(json.dumps({"enabled": True, "blocked_domains": count}, indent=2))
+        return 0
+    if cmd == "disable":
+        disable_netguard()
+        print(json.dumps({"enabled": False}, indent=2))
+        return 0
+    if cmd == "allow":
+        print(json.dumps(add_list_entry("allowlist", args.domain), indent=2))
+        return 0
+    if cmd == "deny":
+        print(json.dumps(add_list_entry("denylist", args.domain), indent=2))
+        return 0
+
+    cfg = config_store().as_dict()
+    cfg["enabled"] = is_enabled()
+    cfg["available_categories"] = list(CATEGORY_DOMAINS.keys())
+    print(json.dumps(cfg, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

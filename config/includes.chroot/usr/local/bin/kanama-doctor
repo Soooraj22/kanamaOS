@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Kanama Doctor: deep self-healing system diagnostics and 1-click --fix auto-remediation."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    is_daemon_running,
+    run_cmd,
+    run_privileged,
+    which_any,
+)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    name: str
+    status: str  # ok | warn | fail
+    detail: str
+    fixable: bool = False
+
+
+def check_command_output(cmd: list[str], timeout: float = 5.0) -> tuple[int, str]:
+    res = run_cmd(cmd, timeout=timeout)
+    return res.returncode, (res.stdout or res.stderr).strip()
+
+
+def check_disk(path: str = "/") -> CheckResult:
+    du = shutil.disk_usage(path)
+    free_gb = round(du.free / (1024 ** 3), 1)
+    status = "ok" if free_gb >= 5.0 else "warn"
+    return CheckResult("disk", status, f"{free_gb} GB free on {path}", fixable=False)
+
+
+def check_flatpak() -> CheckResult:
+    rc, out = check_command_output(["flatpak", "remotes"])
+    if rc == 0 and "flathub" in out.lower():
+        return CheckResult("flatpak", "ok", "Flathub remote configured")
+    return CheckResult("flatpak", "warn", out or "Flathub remote missing", fixable=True)
+
+
+def check_systemd_failed() -> CheckResult:
+    rc, out = check_command_output(["systemctl", "--failed", "--no-legend"])
+    if rc == 0 and not out.strip():
+        return CheckResult("systemd", "ok", "No failed systemd units")
+    if rc == 127:
+        return CheckResult("systemd", "warn", "systemctl unavailable")
+    return CheckResult("systemd", "warn", f"Failed units: {out}", fixable=True)
+
+
+def check_firewall() -> CheckResult:
+    rc, out = check_command_output(["ufw", "status"])
+    if rc == 0 and "active" in out.lower():
+        return CheckResult("firewall", "ok", "UFW firewall active")
+    return CheckResult("firewall", "warn", out or "UFW inactive", fixable=True)
+
+
+def check_apt_health() -> CheckResult:
+    dpkg = which_any("dpkg")
+    if not dpkg:
+        return CheckResult("apt", "ok", "non-APT environment")
+    rc, out = check_command_output([dpkg, "--audit"])
+    if rc == 0 and not out.strip():
+        return CheckResult("apt", "ok", "APT/DPKG database clean")
+    return CheckResult("apt", "warn", out or "DPKG audit reported issues", fixable=True)
+
+
+def check_kanama_daemon() -> CheckResult:
+    if is_daemon_running(timeout=0.3):
+        return CheckResult("kanama-daemon", "ok", "Pre-warmed IPC daemon online")
+    return CheckResult("kanama-daemon", "warn", "kanama-daemon offline (cold fallback active)", fixable=True)
+
+
+def run_diagnostics(disk_path: str = "/") -> dict[str, Any]:
+    results = [
+        check_disk(disk_path),
+        check_flatpak(),
+        check_systemd_failed(),
+        check_firewall(),
+        check_apt_health(),
+        check_kanama_daemon(),
+    ]
+    return {
+        "healthy": all(r.status == "ok" for r in results),
+        "checks": [asdict(r) for r in results],
+    }
+
+
+def run_auto_fix() -> list[dict[str, Any]]:
+    """Attempt safe automatic remediation for fixable warnings/failures."""
+    actions: list[dict[str, Any]] = []
+
+    fp = check_flatpak()
+    if fp.status != "ok" and which_any("flatpak"):
+        res = run_cmd(
+            ["flatpak", "remote-add", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo"],
+            timeout=20.0,
+        )
+        actions.append({"fix": "flathub-remote", "ok": res.ok, "detail": res.output})
+
+    fw = check_firewall()
+    if fw.status != "ok" and which_any("ufw"):
+        run_privileged(["ufw", "default", "deny", "incoming"], timeout=10.0)
+        res = run_privileged(["ufw", "--force", "enable"], timeout=10.0)
+        actions.append({"fix": "ufw-enable", "ok": res.ok, "detail": res.output})
+
+    apt = check_apt_health()
+    if apt.status != "ok" and which_any("dpkg"):
+        res = run_privileged(["dpkg", "--configure", "-a"], timeout=60.0)
+        actions.append({"fix": "dpkg-configure", "ok": res.ok, "detail": res.output})
+
+    dm = check_kanama_daemon()
+    if dm.status != "ok" and which_any("systemctl"):
+        res = run_cmd(["systemctl", "--user", "restart", "kanama-daemon.service"], timeout=10.0)
+        actions.append({"fix": "restart-kanama-daemon", "ok": res.ok, "detail": res.output})
+
+    return actions
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama Doctor self-healing system diagnostics.")
+    parser.add_argument("--fix", action="store_true", help="Automatically remediate fixable issues")
+    parser.add_argument("--json", action="store_true", help="Output JSON report")
+    args = parser.parse_args()
+
+    report = run_diagnostics()
+    if args.fix:
+        report["remediation"] = run_auto_fix()
+        report["post_fix"] = run_diagnostics()
+
+    if args.json or args.fix:
+        print(json.dumps(report, indent=2))
+    else:
+        for c in report["checks"]:
+            print(f"[{c['status'].upper():4s}] {c['name']}: {c['detail']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

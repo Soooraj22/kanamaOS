@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Kanama Voice: live PipeWire mic capture, offline whisper.cpp transcription, and piper/espeak-ng TTS."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    load_json,
+    run_cmd,
+    save_json_atomic,
+    user_config_dir,
+    user_data_dir,
+    which_any,
+)
+
+
+def _set_island_voice(state: str, label: str = "") -> None:
+    island_path = user_config_dir() / "island-state.json"
+    data = load_json(island_path, default={})
+    if not isinstance(data, dict):
+        data = {}
+    data["ai_voice"] = {"state": state, "label": label}
+    save_json_atomic(island_path, data)
+
+
+def default_whisper_model() -> Path:
+    override = os.environ.get("KANAMA_WHISPER_MODEL", "").strip()
+    if override:
+        return Path(override)
+    return user_data_dir("models") / "ggml-base.en.bin"
+
+
+def route_transcript(transcript: str) -> list[str]:
+    """Route a voice transcript to the appropriate Kanama OS command."""
+    q = transcript.strip()
+    lower = q.lower()
+    if "focus" in lower:
+        return ["kanama-mode", "focus"]
+    if "performance" in lower or "game mode" in lower:
+        return ["kanama-mode", "performance"]
+    if "balanced" in lower:
+        return ["kanama-mode", "balanced"]
+    if "battery" in lower or "power saver" in lower:
+        return ["kanama-mode", "powersave"]
+    if "health" in lower or "doctor" in lower or "diagnose" in lower:
+        return ["kanama-doctor"]
+    if "security" in lower or "shield" in lower:
+        return ["kanama-shield", "audit"]
+    if "clipboard" in lower:
+        return ["kanama-clip", "gui"]
+    if "screenshot" in lower or "capture" in lower:
+        return ["kanama-capture", "shot", "region"]
+    if lower.startswith("find ") or lower.startswith("search "):
+        term = q.split(" ", 1)[1].strip()
+        return ["kanama-search", term]
+    return ["kanama-ai", q]
+
+
+def record_mic_wav(out_path: Path, *, duration_s: float = 5.0) -> dict[str, Any]:
+    """Capture 16 kHz mono WAV from PipeWire (pw-record) or ALSA (arecord)."""
+    dur = max(1.0, min(60.0, float(duration_s)))
+    _set_island_voice("listening", "Voice")
+    try:
+        pw_rec = which_any("pw-record")
+        if pw_rec:
+            proc = subprocess.Popen(
+                [pw_rec, "--rate", "16000", "--channels", "1", "--format", "s16", str(out_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                proc.wait(timeout=dur)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            return {"ok": out_path.is_file(), "backend": "pw-record", "path": str(out_path)}
+
+        arecord = which_any("arecord")
+        if arecord:
+            res = run_cmd(
+                [arecord, "-d", str(int(dur)), "-f", "S16_LE", "-r", "16000", "-c", "1", str(out_path)],
+                timeout=dur + 3.0,
+            )
+            return {"ok": res.ok, "backend": "arecord", "path": str(out_path), "detail": res.output}
+
+        return {"ok": False, "error": "pw-record or arecord not installed"}
+    finally:
+        _set_island_voice("idle", "")
+
+
+def transcribe_audio(wav_path: Path, *, model_path: Path | None = None) -> dict[str, Any]:
+    """Transcribe a WAV file offline using whisper.cpp."""
+    if not wav_path.is_file():
+        return {"ok": False, "text": "", "error": f"audio not found: {wav_path}"}
+    whisper = which_any("whisper-cli", "whisper.cpp", "whisper")
+    if not whisper:
+        return {"ok": False, "text": "", "error": "whisper.cpp not installed"}
+
+    model = model_path or default_whisper_model()
+    if not model.is_file():
+        return {"ok": False, "text": "", "error": f"whisper model missing: {model}"}
+
+    _set_island_voice("thinking", "Transcribing")
+    try:
+        res = run_cmd([whisper, "-m", str(model), "-f", str(wav_path), "-nt"], timeout=30.0)
+        text = " ".join(line.strip() for line in res.stdout.splitlines() if line.strip())
+        return {"ok": res.ok, "text": text, "backend": "whisper.cpp", "detail": res.stderr.strip()}
+    finally:
+        _set_island_voice("idle", "")
+
+
+def speak_text(text: str) -> dict[str, Any]:
+    """Speak text offline using piper (preferred) or espeak-ng/espeak."""
+    cleaned = text.strip()
+    if not cleaned:
+        return {"ok": False, "error": "empty text"}
+
+    _set_island_voice("speaking", "Voice")
+    try:
+        piper = which_any("piper")
+        pw_play = which_any("pw-play", "aplay")
+        if piper and pw_play:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                wav = Path(tmp.name)
+            try:
+                res1 = run_cmd([piper, "--output_file", str(wav)], input_text=cleaned, timeout=15.0)
+                if res1.ok:
+                    res2 = run_cmd([pw_play, str(wav)], timeout=15.0)
+                    return {"ok": res2.ok, "backend": "piper", "detail": res2.output}
+            finally:
+                wav.unlink(missing_ok=True)
+
+        espeak = which_any("espeak-ng", "espeak")
+        if espeak:
+            res = run_cmd([espeak, cleaned], timeout=15.0)
+            return {"ok": res.ok, "backend": Path(espeak).name, "detail": res.output}
+
+        return {"ok": False, "error": "neither piper nor espeak-ng installed"}
+    finally:
+        _set_island_voice("idle", "")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Offline Voice Assistant.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_listen = sub.add_parser("listen", help="Record mic, transcribe, and route command")
+    p_listen.add_argument("--seconds", type=float, default=5.0)
+    p_listen.add_argument("--speak", action="store_true")
+
+    p_tr = sub.add_parser("transcribe", help="Transcribe a WAV file with whisper.cpp")
+    p_tr.add_argument("wav")
+
+    p_sp = sub.add_parser("speak", help="Speak text with piper or espeak-ng")
+    p_sp.add_argument("text")
+
+    p_rt = sub.add_parser("route", help="Route a transcript to a Kanama command")
+    p_rt.add_argument("text")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "listen"
+
+    if cmd == "route":
+        print(json.dumps({"cmd": route_transcript(args.text)}, indent=2))
+        return 0
+    if cmd == "speak":
+        res = speak_text(args.text)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "transcribe":
+        res = transcribe_audio(Path(args.wav))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        wav = Path(tmp.name)
+    try:
+        rec = record_mic_wav(wav, duration_s=getattr(args, "seconds", 5.0))
+        if not rec.get("ok"):
+            print(json.dumps(rec, indent=2))
+            return 1
+        tr = transcribe_audio(wav)
+        if not tr.get("ok") or not tr.get("text"):
+            print(json.dumps(tr, indent=2))
+            return 1
+        routed = route_transcript(tr["text"])
+        exec_res = run_cmd(routed, timeout=15.0)
+        if getattr(args, "speak", False) and exec_res.output:
+            speak_text(exec_res.output[:240])
+        print(json.dumps({"transcript": tr["text"], "cmd": routed, "result": exec_res.to_dict()}, indent=2))
+        return 0 if exec_res.ok else 1
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

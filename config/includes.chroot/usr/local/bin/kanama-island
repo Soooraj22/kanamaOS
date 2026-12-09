@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Kanama Island: top-center Dynamic Status Island with live media, privacy LEDs, timers, and AI waveform."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    load_json,
+    run_cmd,
+    user_config_dir,
+    which_any,
+)
+
+
+def state_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "island-state.json",
+        defaults={
+            "timer": {"active": False, "label": "Focus", "ends_at": 0.0},
+            "transfer": {"active": False, "label": "", "percent": 0},
+            "ai_voice": {"state": "idle", "label": ""},
+            "notification": {"title": "", "detail": "", "kind": "info", "expires_at": 0.0},
+            "screen_share_active": False,
+        },
+    )
+
+
+def load_aura_tokens() -> dict[str, Any]:
+    tokens = load_json(user_config_dir() / "aura-tokens.json", default={})
+    if isinstance(tokens, dict) and tokens:
+        return tokens
+    return {
+        "bg_glass": "rgba(18, 24, 42, 0.82)",
+        "border_glass": "rgba(255, 255, 255, 0.16)",
+        "text_primary": "#F8FAFC",
+        "text_secondary": "#94A3B8",
+        "accent": "#60A5FA",
+    }
+
+
+def read_media_status() -> dict[str, Any]:
+    """Query MPRIS2 media playback via playerctl if available."""
+    playerctl = which_any("playerctl")
+    if not playerctl:
+        return {"active": False, "status": "Stopped", "title": "", "artist": ""}
+    res = run_cmd(
+        [playerctl, "metadata", "--format", "{{status}}|{{title}}|{{artist}}"],
+        timeout=1.5,
+    )
+    if not res.ok or not res.stdout.strip():
+        return {"active": False, "status": "Stopped", "title": "", "artist": ""}
+    parts = res.stdout.strip().split("|", 2)
+    status = parts[0] if len(parts) > 0 else "Stopped"
+    title = parts[1] if len(parts) > 1 else ""
+    artist = parts[2] if len(parts) > 2 else ""
+    return {
+        "active": status in ("Playing", "Paused") and bool(title),
+        "status": status,
+        "title": title,
+        "artist": artist,
+    }
+
+
+def detect_privacy_leds(*, proc_asound: Path = Path("/proc/asound")) -> dict[str, bool]:
+    """Detect active microphone, camera, and screen-share streams."""
+    mic_active = False
+    pactl = which_any("pactl")
+    if pactl:
+        res = run_cmd([pactl, "list", "source-outputs", "short"], timeout=1.5)
+        if res.ok and res.stdout.strip():
+            mic_active = True
+    if not mic_active and proc_asound.is_dir():
+        for status_file in proc_asound.glob("card*/pcm*c/sub*/status"):
+            try:
+                if "RUNNING" in status_file.read_text(encoding="utf-8", errors="replace"):
+                    mic_active = True
+                    break
+            except OSError:
+                pass
+
+    cam_active = False
+    fuser = which_any("fuser")
+    if fuser:
+        for dev in sorted(Path("/dev").glob("video*")):
+            res = run_cmd([fuser, str(dev)], timeout=1.0)
+            if res.ok and res.stdout.strip():
+                cam_active = True
+                break
+
+    cfg = state_store().as_dict()
+    screen_share = bool(cfg.get("screen_share_active", False))
+    return {"mic": mic_active, "camera": cam_active, "screen_share": screen_share}
+
+
+def get_island_snapshot() -> dict[str, Any]:
+    """Assemble the complete live Dynamic Status Island payload."""
+    cfg = state_store().as_dict()
+    now = time.time()
+
+    timer = dict(cfg.get("timer", {}))
+    remaining_s = 0
+    if timer.get("active") and float(timer.get("ends_at", 0.0)) > now:
+        remaining_s = int(float(timer["ends_at"]) - now)
+    else:
+        timer["active"] = False
+    timer["remaining_s"] = remaining_s
+    timer["formatted"] = f"{remaining_s // 60:02d}:{remaining_s % 60:02d}"
+
+    notif = dict(cfg.get("notification", {}))
+    if float(notif.get("expires_at", 0.0)) <= now:
+        notif = {"title": "", "detail": "", "kind": "info", "expires_at": 0.0}
+
+    return {
+        "timestamp": round(now, 3),
+        "media": read_media_status(),
+        "privacy": detect_privacy_leds(),
+        "timer": timer,
+        "transfer": cfg.get("transfer", {"active": False, "label": "", "percent": 0}),
+        "ai_voice": cfg.get("ai_voice", {"state": "idle", "label": ""}),
+        "notification": notif,
+    }
+
+
+def start_timer(minutes: float, label: str = "Focus") -> dict[str, Any]:
+    cfg = state_store()
+    ends_at = round(time.time() + max(0.1, minutes) * 60.0, 2)
+    timer = {"active": True, "label": label, "ends_at": ends_at}
+    cfg.set("timer", timer)
+    return timer
+
+
+def stop_timer() -> dict[str, Any]:
+    cfg = state_store()
+    timer = {"active": False, "label": "Focus", "ends_at": 0.0}
+    cfg.set("timer", timer)
+    return timer
+
+
+def push_notification(
+    title: str,
+    *,
+    detail: str = "",
+    kind: str = "info",
+    duration_s: float = 5.0,
+) -> dict[str, Any]:
+    cfg = state_store()
+    notif = {
+        "title": title,
+        "detail": detail,
+        "kind": kind,
+        "expires_at": round(time.time() + max(1.0, duration_s), 2),
+    }
+    cfg.set("notification", notif)
+    return notif
+
+
+def set_ai_voice_state(state: str, label: str = "") -> dict[str, Any]:
+    if state not in ("idle", "listening", "thinking", "speaking"):
+        raise ValueError(f"Invalid AI voice state: {state}")
+    cfg = state_store()
+    payload = {"state": state, "label": label}
+    cfg.set("ai_voice", payload)
+    return payload
+
+
+def set_transfer_progress(label: str, percent: int, *, active: bool = True) -> dict[str, Any]:
+    cfg = state_store()
+    payload = {"active": active and percent < 100, "label": label, "percent": max(0, min(100, percent))}
+    cfg.set("transfer", payload)
+    return payload
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtCore import QPropertyAnimation, QRect, Qt, QTimer  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(get_island_snapshot(), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    tokens = load_aura_tokens()
+
+    class DynamicIsland(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.expanded = False
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+            screen = app.primaryScreen().availableGeometry()
+            self.compact_rect = QRect(screen.x() + (screen.width() - 320) // 2, screen.y() + 10, 320, 40)
+            self.expanded_rect = QRect(screen.x() + (screen.width() - 460) // 2, screen.y() + 10, 460, 150)
+            self.setGeometry(self.compact_rect)
+
+            root = QVBoxLayout(self)
+            root.setContentsMargins(0, 0, 0, 0)
+            self.pill = QWidget()
+            self.pill.setStyleSheet(
+                f"background: {tokens['bg_glass']}; "
+                f"border: 1px solid {tokens['border_glass']}; "
+                "border-radius: 20px;"
+            )
+            root.addWidget(self.pill)
+
+            pill_layout = QVBoxLayout(self.pill)
+            pill_layout.setContentsMargins(14, 6, 14, 8)
+            top_row = QHBoxLayout()
+            self.status_lbl = QLabel("Kanama Aura")
+            self.status_lbl.setStyleSheet(f"color: {tokens['text_primary']}; font-weight: 600; border: none;")
+            self.privacy_lbl = QLabel("")
+            self.privacy_lbl.setStyleSheet("border: none;")
+            top_row.addWidget(self.status_lbl)
+            top_row.addStretch()
+            top_row.addWidget(self.privacy_lbl)
+            pill_layout.addLayout(top_row)
+
+            self.detail_box = QWidget()
+            self.detail_box.setVisible(False)
+            detail_layout = QHBoxLayout(self.detail_box)
+            detail_layout.setContentsMargins(0, 6, 0, 0)
+            self.detail_lbl = QLabel("")
+            self.detail_lbl.setStyleSheet(f"color: {tokens['text_secondary']}; border: none;")
+            play_btn = QPushButton("Play / Pause")
+            play_btn.clicked.connect(lambda: run_cmd(["playerctl", "play-pause"], timeout=1.5))
+            detail_layout.addWidget(self.detail_lbl)
+            detail_layout.addStretch()
+            detail_layout.addWidget(play_btn)
+            pill_layout.addWidget(self.detail_box)
+
+            self.anim = QPropertyAnimation(self, b"geometry")
+            self.anim.setDuration(180)
+
+            self.refresh_timer = QTimer(self)
+            self.refresh_timer.timeout.connect(self.refresh)
+            self.refresh_timer.start(1000)
+            self.refresh()
+
+        def mousePressEvent(self, event: Any) -> None:
+            self.expanded = not self.expanded
+            self.detail_box.setVisible(self.expanded)
+            self.anim.stop()
+            self.anim.setStartValue(self.geometry())
+            self.anim.setEndValue(self.expanded_rect if self.expanded else self.compact_rect)
+            self.anim.start()
+            super().mousePressEvent(event)
+
+        def refresh(self) -> None:
+            snap = get_island_snapshot()
+            priv = snap["privacy"]
+            dots = []
+            if priv["mic"]:
+                dots.append("<span style='color:#F59E0B;'>● MIC</span>")
+            if priv["camera"]:
+                dots.append("<span style='color:#10B981;'>● CAM</span>")
+            if priv["screen_share"]:
+                dots.append("<span style='color:#F43F5E;'>● SHARE</span>")
+            self.privacy_lbl.setText("  ".join(dots))
+
+            if snap["ai_voice"]["state"] != "idle":
+                self.status_lbl.setText(f"AI {snap['ai_voice']['state'].title()}…")
+            elif snap["transfer"]["active"]:
+                self.status_lbl.setText(f"{snap['transfer']['label']} ({snap['transfer']['percent']}%)")
+            elif snap["timer"]["active"]:
+                self.status_lbl.setText(f"{snap['timer']['label']} • {snap['timer']['formatted']}")
+            elif snap["media"]["active"]:
+                self.status_lbl.setText(f"♪ {snap['media']['title'][:28]}")
+            elif snap["notification"]["title"]:
+                self.status_lbl.setText(snap["notification"]["title"])
+            else:
+                self.status_lbl.setText("Kanama Aura")
+
+            artist = snap["media"].get("artist") or "No active media"
+            self.detail_lbl.setText(artist)
+
+    win = DynamicIsland()
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Dynamic Status Island.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("gui", help="Launch Dynamic Status Island overlay")
+    p_status = sub.add_parser("status", help="Show current Dynamic Island state")
+    p_status.add_argument("--json", action="store_true")
+
+    p_timer = sub.add_parser("timer", help="Manage Focus/Countdown timer")
+    p_timer.add_argument("action", choices=["start", "stop"])
+    p_timer.add_argument("minutes", nargs="?", type=float, default=25.0)
+    p_timer.add_argument("--label", default="Focus")
+
+    p_notif = sub.add_parser("notify", help="Push a live pill notification")
+    p_notif.add_argument("--title", required=True)
+    p_notif.add_argument("--detail", default="")
+    p_notif.add_argument("--kind", default="info")
+    p_notif.add_argument("--duration", type=float, default=5.0)
+
+    p_ai = sub.add_parser("set-ai", help="Set AI voice waveform state")
+    p_ai.add_argument("state", choices=["idle", "listening", "thinking", "speaking"])
+    p_ai.add_argument("--label", default="")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "timer":
+        res = start_timer(args.minutes, args.label) if args.action == "start" else stop_timer()
+        print(json.dumps(res, indent=2))
+        return 0
+    if cmd == "notify":
+        res = push_notification(args.title, detail=args.detail, kind=args.kind, duration_s=args.duration)
+        print(json.dumps(res, indent=2))
+        return 0
+    if cmd == "set-ai":
+        res = set_ai_voice_state(args.state, args.label)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    snap = get_island_snapshot()
+    print(json.dumps(snap, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

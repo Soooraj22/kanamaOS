@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Kanama Clip: Super+V Visual Clipboard Vault backed by kanama-daemon."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    daemon_request,
+    load_json,
+    run_cmd,
+    save_json_atomic,
+    user_cache_dir,
+    which_any,
+)
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+
+
+def _fallback_path() -> Path:
+    return user_cache_dir() / "clipboard.json"
+
+
+def classify_content(content: str) -> str:
+    stripped = content.strip()
+    if _HEX_COLOR_RE.match(stripped):
+        return "color"
+    p = Path(stripped)
+    if stripped.startswith("/") and p.suffix.lower() in _IMAGE_EXTS:
+        return "image"
+    if stripped.startswith("/") and "\n" not in stripped and len(stripped) < 512:
+        return "path"
+    return "text"
+
+
+def list_clips(query: str = "", limit: int = 50) -> list[dict[str, Any]]:
+    res = daemon_request("clip.list", {"query": query, "limit": limit}, timeout=0.4)
+    if res.get("ok"):
+        return list(res.get("items", []))
+
+    items = load_json(_fallback_path(), default=[])
+    if not isinstance(items, list):
+        return []
+    q = query.strip().lower()
+    if q:
+        items = [i for i in items if q in str(i.get("content", "")).lower()]
+    pinned = [i for i in items if i.get("pinned")]
+    unpinned = [i for i in items if not i.get("pinned")]
+    return (pinned + unpinned)[:limit]
+
+
+def add_clip(content: str, *, pinned: bool = False, source: str = "clipboard") -> dict[str, Any]:
+    kind = classify_content(content)
+    res = daemon_request(
+        "clip.add",
+        {"content": content, "kind": kind, "pinned": pinned, "source": source},
+        timeout=0.4,
+    )
+    if res.get("ok"):
+        return dict(res.get("item", {}))
+
+    items = load_json(_fallback_path(), default=[])
+    if not isinstance(items, list):
+        items = []
+    digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:16]
+    kept = [i for i in items if i.get("id") != digest]
+    entry = {
+        "id": digest,
+        "content": content,
+        "kind": kind,
+        "source": source,
+        "pinned": pinned,
+        "timestamp": round(time.time(), 3),
+    }
+    save_json_atomic(_fallback_path(), [entry, *kept][:200])
+    return entry
+
+
+def pin_clip(item_id: str, pinned: bool = True) -> bool:
+    res = daemon_request("clip.pin", {"id": item_id, "pinned": pinned}, timeout=0.4)
+    if res.get("ok"):
+        return bool(res.get("updated"))
+
+    items = load_json(_fallback_path(), default=[])
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if item.get("id") == item_id:
+            item["pinned"] = pinned
+            save_json_atomic(_fallback_path(), items)
+            return True
+    return False
+
+
+def remove_clip(item_id: str) -> bool:
+    res = daemon_request("clip.remove", {"id": item_id}, timeout=0.4)
+    if res.get("ok"):
+        return bool(res.get("removed"))
+
+    items = load_json(_fallback_path(), default=[])
+    if not isinstance(items, list):
+        return False
+    filtered = [i for i in items if i.get("id") != item_id]
+    if len(filtered) != len(items):
+        save_json_atomic(_fallback_path(), filtered)
+        return True
+    return False
+
+
+def clear_clips(*, keep_pinned: bool = True) -> int:
+    res = daemon_request("clip.clear", {"keep_pinned": keep_pinned}, timeout=0.4)
+    if res.get("ok"):
+        return int(res.get("removed", 0))
+
+    items = load_json(_fallback_path(), default=[])
+    if not isinstance(items, list):
+        return 0
+    kept = [i for i in items if i.get("pinned")] if keep_pinned else []
+    save_json_atomic(_fallback_path(), kept)
+    return len(items) - len(kept)
+
+
+def copy_plain_text(content: str) -> tuple[bool, str]:
+    """Write plain text to the Wayland/X11 system clipboard."""
+    wl_copy = which_any("wl-copy")
+    if wl_copy:
+        res = run_cmd([wl_copy, "--type", "text/plain"], input_text=content, timeout=2.0)
+        return res.ok, "wl-copy" if res.ok else res.output
+    xclip = which_any("xclip")
+    if xclip:
+        res = run_cmd([xclip, "-selection", "clipboard"], input_text=content, timeout=2.0)
+        return res.ok, "xclip" if res.ok else res.output
+    return False, "no clipboard backend (wl-copy/xclip)"
+
+
+def paste_clip_by_id(item_id: str) -> dict[str, Any]:
+    items = list_clips(limit=200)
+    match = next((i for i in items if i.get("id") == item_id), None)
+    if match is None:
+        raise ValueError(f"Clipboard item not found: {item_id}")
+    ok, backend = copy_plain_text(str(match.get("content", "")))
+    return {"copied": ok, "backend": backend, "item": match}
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtCore import Qt  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QLineEdit,
+            QListWidget,
+            QListWidgetItem,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps({"items": list_clips(limit=20)}, indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama Clipboard Vault")
+    win.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+    win.resize(500, 560)
+
+    layout = QVBoxLayout(win)
+    header = QLabel("Kanama Clipboard Vault (Super+V)")
+    header.setStyleSheet("font-size: 16px; font-weight: 600;")
+    layout.addWidget(header)
+
+    search = QLineEdit()
+    search.setPlaceholderText("Search clipboard history, colors, snippets…")
+    layout.addWidget(search)
+
+    lst = QListWidget()
+    layout.addWidget(lst)
+
+    def _reload(q: str = "") -> None:
+        lst.clear()
+        for item in list_clips(query=q, limit=60):
+            prefix = "📌 " if item.get("pinned") else ""
+            badge = f"[{item.get('kind', 'text')}] "
+            preview = str(item.get("content", "")).replace("\n", " ")[:90]
+            li = QListWidgetItem(f"{prefix}{badge}{preview}")
+            li.setData(Qt.ItemDataRole.UserRole, item)
+            lst.addItem(li)
+
+    search.textChanged.connect(_reload)
+
+    btn_row = QHBoxLayout()
+    paste_btn = QPushButton("Plain-Text Copy")
+    pin_btn = QPushButton("Pin / Unpin")
+    clear_btn = QPushButton("Clear Unpinned")
+    btn_row.addWidget(paste_btn)
+    btn_row.addWidget(pin_btn)
+    btn_row.addWidget(clear_btn)
+    layout.addLayout(btn_row)
+
+    def _selected() -> dict[str, Any] | None:
+        cur = lst.currentItem()
+        return cur.data(Qt.ItemDataRole.UserRole) if cur else None
+
+    def _do_copy() -> None:
+        sel = _selected()
+        if sel:
+            copy_plain_text(str(sel.get("content", "")))
+            win.close()
+
+    def _do_pin() -> None:
+        sel = _selected()
+        if sel:
+            pin_clip(str(sel["id"]), not bool(sel.get("pinned")))
+            _reload(search.text())
+
+    def _do_clear() -> None:
+        clear_clips(keep_pinned=True)
+        _reload(search.text())
+
+    paste_btn.clicked.connect(_do_copy)
+    pin_btn.clicked.connect(_do_pin)
+    clear_btn.clicked.connect(_do_clear)
+
+    _reload()
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Visual Clipboard Vault.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_list = sub.add_parser("list", help="List clipboard items")
+    p_list.add_argument("--query", default="")
+    p_list.add_argument("--limit", type=int, default=50)
+
+    p_add = sub.add_parser("add", help="Add item to clipboard vault")
+    p_add.add_argument("content")
+    p_add.add_argument("--pin", action="store_true")
+
+    p_paste = sub.add_parser("paste", help="Copy item by ID to system clipboard as plain text")
+    p_paste.add_argument("id")
+
+    p_pin = sub.add_parser("pin", help="Pin or unpin an item")
+    p_pin.add_argument("id")
+    p_pin.add_argument("--unpin", action="store_true")
+
+    p_rm = sub.add_parser("remove", help="Remove an item by ID")
+    p_rm.add_argument("id")
+
+    p_clr = sub.add_parser("clear", help="Clear clipboard history")
+    p_clr.add_argument("--all", action="store_true", help="Also remove pinned items")
+
+    sub.add_parser("gui", help="Open Clipboard Vault GUI")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "list"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "add":
+        print(json.dumps(add_clip(args.content, pinned=args.pin), indent=2))
+        return 0
+    if cmd == "paste":
+        print(json.dumps(paste_clip_by_id(args.id), indent=2))
+        return 0
+    if cmd == "pin":
+        print(json.dumps({"updated": pin_clip(args.id, not args.unpin)}, indent=2))
+        return 0
+    if cmd == "remove":
+        print(json.dumps({"removed": remove_clip(args.id)}, indent=2))
+        return 0
+    if cmd == "clear":
+        print(json.dumps({"removed": clear_clips(keep_pinned=not args.all)}, indent=2))
+        return 0
+
+    print(json.dumps({"items": list_clips(query=getattr(args, "query", ""), limit=getattr(args, "limit", 50))}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

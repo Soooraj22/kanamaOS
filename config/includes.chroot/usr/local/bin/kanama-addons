@@ -1,0 +1,37 @@
+#!/bin/sh
+set -e
+
+ADDON="${1:-}"
+
+case "$ADDON" in
+  waydroid)
+    echo "==> Installing Waydroid (Android apps on Kanama OS)..."
+    sudo apt update && sudo apt install -y curl ca-certificates
+    curl -fsSL https://repo.waydro.id | sudo bash
+    sudo apt install -y waydroid
+    echo "Done! Run 'sudo waydroid init' to initialize Android."
+    ;;
+  tailscale)
+    echo "==> Installing Tailscale (Encrypted Mesh VPN)..."
+    curl -fsSL https://tailscale.com/install.sh | sh
+    echo "Done! Run 'sudo tailscale up' to connect."
+    ;;
+  ollama)
+    echo "==> Installing Ollama (Offline Local AI)..."
+    curl -fsSL https://ollama.com/install.sh | sh
+    echo "Done! Run 'ollama run llama3.2' to start."
+    ;;
+  bottles)
+    echo "==> Installing Bottles (Windows .exe compatibility)..."
+    flatpak install -y flathub com.usebottles.bottles
+    ;;
+  syncthing)
+    echo "==> Enabling Syncthing P2P Sync for current user..."
+    systemctl --user enable --now syncthing.service
+    echo "Syncthing Web UI: http://127.0.0.1:8384"
+    ;;
+  *)
+    echo "Usage: kanama-addons [waydroid|tailscale|ollama|bottles|syncthing]" >&2
+    exit 1
+    ;;
+esac

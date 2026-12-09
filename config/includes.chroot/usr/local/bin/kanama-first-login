@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+FLAG="$HOME/.config/kanama-first-login-done"
+[ -f "$FLAG" ] && exit 0
+
+if command -v plasma-apply-wallpaperimage >/dev/null 2>&1; then
+  if [ -f /usr/share/backgrounds/kanama/kanama-dark.png ]; then
+    plasma-apply-wallpaperimage /usr/share/backgrounds/kanama/kanama-dark.png || true
+  fi
+fi
+
+# Initialize Aura Glass Dark theme with wallpaper-reactive accent
+if [ -x /usr/local/bin/kanama-layout ]; then
+  /usr/local/bin/kanama-layout theme aura-dark --from-wallpaper /usr/share/backgrounds/kanama/kanama-dark.png >/dev/null 2>&1 || true
+fi
+
+# Enable pre-warmed resident daemon, background RAG indexer, and Vault auto-lock
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  for svc in kanama-daemon.service kanama-indexer.service kanama-vault-autolock.service; do
+    systemctl --user enable --now "$svc" >/dev/null 2>&1 || true
+  done
+fi
+
+mkdir -p "$HOME/.config"
+touch "$FLAG"

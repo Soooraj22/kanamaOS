@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Kanama Power: battery charge-limit cap, health/cycles, and AC/battery thermal switching."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    read_battery_info,
+    read_thermals,
+    run_cmd,
+    run_privileged,
+    user_config_dir,
+    which_any,
+)
+
+
+def config_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "power.json",
+        defaults={
+            "charge_limit": 80,
+            "ac_profile": "performance",
+            "battery_profile": "power-saver",
+            "auto_thermal_switch": True,
+        },
+    )
+
+
+def set_charge_limit(
+    percent: int,
+    *,
+    base: Path = Path("/sys/class/power_supply"),
+) -> list[str]:
+    """Validate and apply battery charge threshold (50-100%)."""
+    limit = int(percent)
+    if limit < 50 or limit > 100:
+        raise ValueError("Charge limit must be between 50 and 100 percent.")
+
+    written: list[str] = []
+    if base.is_dir():
+        for bat in sorted(base.glob("BAT*")):
+            thresh = bat / "charge_control_end_threshold"
+            if thresh.is_file():
+                try:
+                    thresh.write_text(f"{limit}\n", encoding="utf-8")
+                    written.append(str(thresh))
+                except OSError:
+                    res = run_privileged(["tee", str(thresh)], timeout=5.0)
+                    if res.ok:
+                        written.append(str(thresh))
+
+    cfg = config_store()
+    cfg.set("charge_limit", limit)
+    return written
+
+
+def apply_ac_battery_policy(
+    *,
+    on_ac: bool | None = None,
+    sys_root: Path = Path("/sys"),
+) -> dict[str, Any]:
+    """Switch power-profiles-daemon mode based on AC vs battery state."""
+    cfg = config_store()
+    if on_ac is None:
+        bats = read_battery_info(sys_root)
+        on_ac = not bats or bats[0].get("status") in ("Charging", "Full", "Not charging")
+
+    target = str(cfg.get("ac_profile" if on_ac else "battery_profile", "balanced"))
+    applied = False
+    ppctl = which_any("powerprofilesctl")
+    if ppctl:
+        applied = run_cmd([ppctl, "set", target], timeout=5.0).ok
+
+    return {"on_ac": on_ac, "profile": target, "applied": applied}
+
+
+def get_power_status() -> dict[str, Any]:
+    return {
+        "config": config_store().as_dict(),
+        "batteries": read_battery_info(),
+        "thermals": read_thermals(),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama Power battery & thermal manager.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_lim = sub.add_parser("limit", help="Set battery charge-limit cap (50-100%)")
+    p_lim.add_argument("percent", type=int)
+
+    p_pol = sub.add_parser("auto-switch", help="Apply AC vs battery power profile")
+    p_pol.add_argument("--ac", action="store_true")
+    p_pol.add_argument("--battery", action="store_true")
+
+    sub.add_parser("status", help="Show battery health, cycles, and thermal status")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "limit":
+        written = set_charge_limit(args.percent)
+        print(json.dumps({"charge_limit": args.percent, "written_paths": written}, indent=2))
+        return 0
+    if cmd == "auto-switch":
+        on_ac = True if args.ac else (False if args.battery else None)
+        print(json.dumps(apply_ac_battery_policy(on_ac=on_ac), indent=2))
+        return 0
+
+    print(json.dumps(get_power_status(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

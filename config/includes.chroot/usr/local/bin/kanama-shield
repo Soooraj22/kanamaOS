@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Kanama Shield: 12-point zero-trust security audit, USBGuard BadUSB protection, and Travel Lockdown."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    run_cmd,
+    run_privileged,
+    user_config_dir,
+    which_any,
+)
+
+THREAT_PROFILES = ("standard", "public-wifi", "lockdown")
+
+
+def config_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "shield.json",
+        defaults={"profile": "standard", "mic_killed": False, "bluetooth_blocked": False},
+    )
+
+
+def _read_sys_str(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def audit_system() -> dict[str, Any]:
+    """Run the 12-point Kanama Shield security audit."""
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, passed: bool, detail: str) -> None:
+        checks.append({"name": name, "passed": bool(passed), "detail": detail})
+
+    # 1. Kernel kptr_restrict
+    kptr = _read_sys_str(Path("/proc/sys/kernel/kptr_restrict"))
+    add("kernel_kptr_restrict", kptr == "2", f"kptr_restrict={kptr or 'unavailable'}")
+
+    # 2. Yama ptrace_scope
+    yama = _read_sys_str(Path("/proc/sys/kernel/yama/ptrace_scope"))
+    add("kernel_yama_ptrace", yama in ("1", "2", "3"), f"ptrace_scope={yama or 'unavailable'}")
+
+    # 3. ASLR
+    aslr = _read_sys_str(Path("/proc/sys/kernel/randomize_va_space"))
+    add("kernel_aslr", aslr == "2", f"randomize_va_space={aslr or 'unavailable'}")
+
+    # 4. UFW Firewall
+    ufw = which_any("ufw")
+    ufw_ok = False
+    ufw_detail = "ufw not installed"
+    if ufw:
+        r = run_cmd([ufw, "status"], timeout=3.0)
+        ufw_ok = r.ok and "active" in r.stdout.lower()
+        ufw_detail = r.output.splitlines()[0] if r.output else "inactive"
+    add("ufw_firewall", ufw_ok, ufw_detail)
+
+    # 5. AppArmor
+    aa_enabled = _read_sys_str(Path("/sys/module/apparmor/parameters/enabled")) == "Y"
+    if not aa_enabled:
+        aa_bin = which_any("aa-enabled")
+        if aa_bin:
+            aa_enabled = run_cmd([aa_bin], timeout=2.0).ok
+    add("apparmor", aa_enabled, "AppArmor active" if aa_enabled else "AppArmor inactive")
+
+    # 6. Sandbox runtime (Firejail / Bubblewrap)
+    sb = which_any("firejail", "bwrap")
+    add("sandbox_runtime", sb is not None, sb or "firejail/bwrap not installed")
+
+    # 7. Wi-Fi MAC Randomization
+    nm_conf = Path("/etc/NetworkManager/conf.d/kanama-privacy.conf")
+    nm_ok = nm_conf.is_file() and "rand-mac" in _read_sys_str(nm_conf).lower()
+    add("wifi_mac_randomization", nm_ok, str(nm_conf) if nm_ok else "privacy conf missing")
+
+    # 8. DNS-over-TLS
+    dns_conf = Path("/etc/systemd/resolved.conf.d/kanama-dns.conf")
+    dns_ok = dns_conf.is_file() and "dnsovertls" in _read_sys_str(dns_conf).lower()
+    add("dns_over_tls", dns_ok, str(dns_conf) if dns_ok else "DoT conf missing")
+
+    # 9. USBGuard BadUSB protection
+    usbg = which_any("usbguard")
+    usbg_ok = False
+    usbg_detail = "usbguard not installed"
+    if usbg:
+        r = run_cmd(["systemctl", "is-active", "usbguard"], timeout=2.0)
+        usbg_ok = r.ok and r.stdout.strip() == "active"
+        usbg_detail = r.stdout.strip() or "inactive"
+    add("usbguard_badusb", usbg_ok, usbg_detail)
+
+    # 10. Secure Boot / TPM 2.0
+    tpm_ok = Path("/sys/class/tpm/tpm0").is_dir()
+    add("tpm_secure_boot", tpm_ok, "TPM device present" if tpm_ok else "no TPM device detected")
+
+    # 11. Unattended security upgrades
+    unatt = Path("/etc/apt/apt.conf.d/50kanama-unattended")
+    add("unattended_upgrades", unatt.is_file(), str(unatt) if unatt.is_file() else "missing")
+
+    # 12. Open listening ports check
+    ss_bin = which_any("ss")
+    ports_ok = True
+    ports_detail = "no ss binary"
+    if ss_bin:
+        r = run_cmd([ss_bin, "-tuln"], timeout=3.0)
+        public_lines = [ln for ln in r.stdout.splitlines() if "0.0.0.0:" in ln or "[::]:" in ln]
+        ports_ok = len(public_lines) <= 2
+        ports_detail = f"{len(public_lines)} public listener(s)"
+    add("open_ports_minimal", ports_ok, ports_detail)
+
+    score = sum(1 for c in checks if c["passed"])
+    return {
+        "score": score,
+        "total": len(checks),
+        "percent": round((score / len(checks)) * 100.0, 1),
+        "profile": config_store().get("profile", "standard"),
+        "checks": checks,
+    }
+
+
+def set_profile(profile: str) -> dict[str, Any]:
+    """Switch Kanama Shield threat profile: standard, public-wifi, or lockdown."""
+    if profile not in THREAT_PROFILES:
+        raise ValueError(f"Unknown threat profile: {profile}")
+
+    actions: list[str] = []
+    mic_killed = False
+    bt_blocked = False
+
+    if profile == "standard":
+        if which_any("ufw"):
+            run_privileged(["ufw", "default", "allow", "outgoing"], timeout=5.0)
+            actions.append("ufw allow outgoing")
+        if which_any("rfkill"):
+            run_cmd(["rfkill", "unblock", "bluetooth"], timeout=3.0)
+            actions.append("bluetooth unblocked")
+        if which_any("pactl"):
+            run_cmd(["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "0"], timeout=3.0)
+            actions.append("mic unmuted")
+
+    elif profile == "public-wifi":
+        if which_any("ufw"):
+            run_privileged(["ufw", "default", "deny", "incoming"], timeout=5.0)
+            actions.append("ufw deny incoming")
+        if which_any("rfkill"):
+            run_cmd(["rfkill", "block", "bluetooth"], timeout=3.0)
+            bt_blocked = True
+            actions.append("bluetooth blocked")
+
+    elif profile == "lockdown":
+        if which_any("ufw"):
+            run_privileged(["ufw", "default", "deny", "incoming"], timeout=5.0)
+            run_privileged(["ufw", "default", "deny", "outgoing"], timeout=5.0)
+            actions.append("ufw strict lockdown")
+        if which_any("rfkill"):
+            run_cmd(["rfkill", "block", "bluetooth"], timeout=3.0)
+            bt_blocked = True
+            actions.append("bluetooth kill-switch")
+        if which_any("pactl"):
+            run_cmd(["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "1"], timeout=3.0)
+            mic_killed = True
+            actions.append("mic kill-switch")
+
+    cfg = config_store()
+    cfg.update({"profile": profile, "mic_killed": mic_killed, "bluetooth_blocked": bt_blocked})
+    return {
+        "profile": profile,
+        "mic_killed": mic_killed,
+        "bluetooth_blocked": bt_blocked,
+        "actions": actions,
+    }
+
+
+def usb_action(action: str, device_id: str | None = None) -> dict[str, Any]:
+    """List, allow, or block USB devices via USBGuard."""
+    usbg = which_any("usbguard")
+    if not usbg:
+        return {"ok": False, "error": "usbguard not installed", "devices": []}
+    if action == "list":
+        res = run_cmd([usbg, "list-devices"], timeout=5.0)
+        devices = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        return {"ok": res.ok, "devices": devices}
+    if not device_id:
+        raise ValueError("device_id required for allow/block")
+    sub = "allow-device" if action == "allow" else "block-device"
+    res = run_privileged([usbg, sub, device_id], timeout=10.0)
+    return {"ok": res.ok, "action": sub, "device_id": device_id, "detail": res.output}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama Shield 12-Point Security & USBGuard.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("audit", help="Run 12-point security audit")
+
+    p_prof = sub.add_parser("profile", help="Switch threat profile")
+    p_prof.add_argument("name", choices=list(THREAT_PROFILES))
+
+    p_usb = sub.add_parser("usb", help="Manage USBGuard BadUSB protection")
+    p_usb.add_argument("action", choices=["list", "allow", "block"])
+    p_usb.add_argument("device_id", nargs="?", default=None)
+
+    args = parser.parse_args()
+    cmd = args.cmd or "audit"
+
+    if cmd == "profile":
+        print(json.dumps(set_profile(args.name), indent=2))
+        return 0
+    if cmd == "usb":
+        res = usb_action(args.action, args.device_id)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    print(json.dumps(audit_system(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

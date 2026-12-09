@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Kanama GameBoost: GameMode, MangoHud FPS overlay, CPU governor boost, and 1-click Windows .exe runner."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    ensure_dir,
+    run_cmd,
+    user_config_dir,
+    which_any,
+)
+
+
+def config_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "gaming.json",
+        defaults={"boost": False, "mangohud": False, "bottle": "KanamaGaming"},
+    )
+
+
+def mangohud_conf_path() -> Path:
+    return Path.home() / ".config" / "MangoHud" / "MangoHud.conf"
+
+
+def set_gameboost(enabled: bool) -> dict[str, Any]:
+    cfg = config_store()
+    cfg.set("boost", enabled)
+    applied_profile = False
+    ppctl = which_any("powerprofilesctl")
+    if ppctl:
+        target = "performance" if enabled else "balanced"
+        applied_profile = run_cmd([ppctl, "set", target], timeout=5.0).ok
+    return {"boost": enabled, "power_profile_applied": applied_profile}
+
+
+def set_mangohud(enabled: bool, *, conf_path: Path | None = None) -> dict[str, Any]:
+    cfg = config_store()
+    cfg.set("mangohud", enabled)
+    target = conf_path or mangohud_conf_path()
+    ensure_dir(target.parent)
+    if enabled:
+        target.write_text(
+            "# Kanama GameBoost MangoHud Overlay\nfps\nframetime\ngpu_temp\ncpu_temp\nvram\nram\n",
+            encoding="utf-8",
+        )
+    elif target.is_file():
+        target.write_text("# Kanama GameBoost MangoHud Overlay (disabled)\nno_display\n", encoding="utf-8")
+    return {"mangohud": enabled, "conf_path": str(target)}
+
+
+def run_windows_exe(exe_path: Path, *, bottle: str = "KanamaGaming") -> dict[str, Any]:
+    if not exe_path.is_file():
+        raise FileNotFoundError(f"Executable not found: {exe_path}")
+
+    bottles = which_any("bottles-cli")
+    if bottles:
+        res = run_cmd([bottles, "run", "-b", bottle, "-e", str(exe_path)], timeout=30.0)
+        return {"ok": res.ok, "backend": "bottles", "bottle": bottle, "detail": res.output}
+
+    wine = which_any("wine")
+    if wine:
+        res = run_cmd([wine, str(exe_path)], timeout=30.0)
+        return {"ok": res.ok, "backend": "wine", "detail": res.output}
+
+    return {"ok": False, "error": "neither bottles-cli nor wine installed"}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama GameBoost & Windows .exe Runner.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_b = sub.add_parser("boost", help="Enable or disable GameBoost")
+    p_b.add_argument("state", choices=["on", "off"])
+
+    p_m = sub.add_parser("mangohud", help="Toggle MangoHud FPS/frametime overlay")
+    p_m.add_argument("state", choices=["on", "off"])
+
+    p_exe = sub.add_parser("run-exe", help="Run a Windows .exe via Bottles or Wine")
+    p_exe.add_argument("path")
+    p_exe.add_argument("--bottle", default="KanamaGaming")
+
+    sub.add_parser("status", help="Show GameBoost status")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "boost":
+        print(json.dumps(set_gameboost(args.state == "on"), indent=2))
+        return 0
+    if cmd == "mangohud":
+        print(json.dumps(set_mangohud(args.state == "on"), indent=2))
+        return 0
+    if cmd == "run-exe":
+        res = run_windows_exe(Path(args.path), bottle=args.bottle)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    print(json.dumps(config_store().as_dict(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

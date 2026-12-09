@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Kanama Capture: instant screenshots, 60 fps PipeWire recording, annotation, and MP4/GIF export."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    ensure_dir,
+    load_json,
+    run_cmd,
+    save_json_atomic,
+    user_cache_dir,
+    user_config_dir,
+    which_any,
+)
+
+
+def captures_dir() -> Path:
+    return ensure_dir(Path.home() / "Pictures" / "Kanama Captures")
+
+
+def session_file() -> Path:
+    return user_cache_dir() / "capture-session.json"
+
+
+def _set_island_share(active: bool) -> None:
+    island_state = user_config_dir() / "island-state.json"
+    data = load_json(island_state, default={})
+    if not isinstance(data, dict):
+        data = {}
+    data["screen_share_active"] = active
+    save_json_atomic(island_state, data)
+
+
+def take_screenshot(mode: str = "region", *, output: Path | None = None) -> dict[str, Any]:
+    """Capture a region, active window, or fullscreen screenshot."""
+    if mode not in ("region", "window", "fullscreen"):
+        raise ValueError(f"Unsupported capture mode: {mode}")
+    out = output or (captures_dir() / f"capture-{time.strftime('%Y%m%d-%H%M%S')}.png")
+    ensure_dir(out.parent)
+
+    spectacle = which_any("spectacle")
+    if spectacle:
+        flag = {"region": "-r", "window": "-a", "fullscreen": "-f"}[mode]
+        res = run_cmd([spectacle, "-b", "-n", flag, "-o", str(out)], timeout=30.0)
+        return {"ok": res.ok, "backend": "spectacle", "output": str(out), "detail": res.output}
+
+    grim = which_any("grim")
+    if grim:
+        cmd = [grim, str(out)]
+        if mode == "region":
+            slurp = which_any("slurp")
+            if slurp:
+                geom = run_cmd([slurp], timeout=30.0)
+                if geom.ok and geom.stdout.strip():
+                    cmd = [grim, "-g", geom.stdout.strip(), str(out)]
+        res = run_cmd(cmd, timeout=30.0)
+        return {"ok": res.ok, "backend": "grim", "output": str(out), "detail": res.output}
+
+    return {"ok": False, "error": "spectacle or grim not installed", "output": str(out)}
+
+
+def build_record_command(
+    output: Path,
+    *,
+    fps: int = 60,
+    with_audio: bool = True,
+) -> tuple[list[str], str]:
+    """Select the best 60 fps PipeWire/Wayland recording backend."""
+    wf_rec = which_any("wf-recorder")
+    if wf_rec:
+        cmd = [wf_rec, "-f", str(output), "-r", str(fps)]
+        if with_audio:
+            cmd.append("--audio")
+        return cmd, "wf-recorder"
+
+    ffmpeg = which_any("ffmpeg")
+    if ffmpeg:
+        cmd = [ffmpeg, "-y", "-framerate", str(fps), "-f", "pipewire", "-i", "0"]
+        if with_audio:
+            cmd.extend(["-f", "pulse", "-i", "default"])
+        cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(output)])
+        return cmd, "ffmpeg-pipewire"
+
+    return [], "none"
+
+
+def start_recording(
+    *,
+    fps: int = 60,
+    with_audio: bool = True,
+    output: Path | None = None,
+) -> dict[str, Any]:
+    existing = load_json(session_file(), default={})
+    if isinstance(existing, dict) and existing.get("recording"):
+        return {"ok": False, "error": "recording already in progress", **existing}
+
+    out = output or (captures_dir() / f"recording-{time.strftime('%Y%m%d-%H%M%S')}.mp4")
+    ensure_dir(out.parent)
+    cmd, backend = build_record_command(out, fps=fps, with_audio=with_audio)
+    if not cmd:
+        return {"ok": False, "error": "wf-recorder or ffmpeg not installed"}
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    session = {
+        "recording": True,
+        "pid": proc.pid,
+        "backend": backend,
+        "fps": fps,
+        "audio": with_audio,
+        "output": str(out),
+        "started_at": round(time.time(), 2),
+    }
+    save_json_atomic(session_file(), session)
+    _set_island_share(True)
+    return {"ok": True, **session}
+
+
+def stop_recording() -> dict[str, Any]:
+    session = load_json(session_file(), default={})
+    if not isinstance(session, dict) or not session.get("recording"):
+        _set_island_share(False)
+        return {"ok": False, "error": "no active recording"}
+
+    pid = int(session.get("pid", 0))
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGINT)
+        except OSError:
+            pass
+
+    session["recording"] = False
+    session["stopped_at"] = round(time.time(), 2)
+    save_json_atomic(session_file(), session)
+    _set_island_share(False)
+    return {"ok": True, **session}
+
+
+def export_gif(
+    input_mp4: Path,
+    *,
+    output: Path | None = None,
+    fps: int = 15,
+    width: int = 960,
+) -> dict[str, Any]:
+    """Export an MP4 recording to a high-quality palette-mapped GIF."""
+    if not input_mp4.is_file():
+        raise FileNotFoundError(f"Recording not found: {input_mp4}")
+    out = output or input_mp4.with_suffix(".gif")
+    ffmpeg = which_any("ffmpeg")
+    if not ffmpeg:
+        return {"ok": False, "error": "ffmpeg not installed"}
+    vf = (
+        f"fps={fps},scale={width}:-1:flags=lanczos,"
+        "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+    )
+    res = run_cmd([ffmpeg, "-y", "-i", str(input_mp4), "-vf", vf, str(out)], timeout=120.0)
+    return {"ok": res.ok, "output": str(out), "detail": res.output}
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(load_json(session_file(), default={"recording": False}), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama Capture Studio")
+    win.resize(480, 180)
+    layout = QVBoxLayout(win)
+
+    lbl = QLabel("Kanama Capture & 60 fps Recording Studio")
+    lbl.setStyleSheet("font-size: 15px; font-weight: 600;")
+    layout.addWidget(lbl)
+
+    row = QHBoxLayout()
+    for mode in ("region", "window", "fullscreen"):
+        btn = QPushButton(f"Shot: {mode.title()}")
+        btn.clicked.connect(lambda _c=False, m=mode: take_screenshot(m))
+        row.addWidget(btn)
+    rec_btn = QPushButton("Start 60fps Rec")
+    rec_btn.clicked.connect(lambda: start_recording(fps=60, with_audio=True))
+    stop_btn = QPushButton("Stop Rec")
+    stop_btn.clicked.connect(stop_recording)
+    row.addWidget(rec_btn)
+    row.addWidget(stop_btn)
+    layout.addLayout(row)
+
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Screen Capture & Recording Studio.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_shot = sub.add_parser("shot", help="Take screenshot")
+    p_shot.add_argument("mode", nargs="?", default="region", choices=["region", "window", "fullscreen"])
+    p_shot.add_argument("--output", default=None)
+
+    p_rec = sub.add_parser("record", help="Start or stop 60 fps recording")
+    p_rec.add_argument("action", choices=["start", "stop"])
+    p_rec.add_argument("--fps", type=int, default=60)
+    p_rec.add_argument("--no-audio", action="store_true")
+    p_rec.add_argument("--output", default=None)
+
+    p_gif = sub.add_parser("export-gif", help="Export MP4 recording to GIF")
+    p_gif.add_argument("input")
+    p_gif.add_argument("--output", default=None)
+    p_gif.add_argument("--fps", type=int, default=15)
+    p_gif.add_argument("--width", type=int, default=960)
+
+    sub.add_parser("status", help="Show active capture session")
+    sub.add_parser("gui", help="Open Capture Studio GUI")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "shot":
+        out = Path(args.output) if args.output else None
+        res = take_screenshot(args.mode, output=out)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "record":
+        if args.action == "start":
+            out = Path(args.output) if args.output else None
+            res = start_recording(fps=args.fps, with_audio=not args.no_audio, output=out)
+        else:
+            res = stop_recording()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "export-gif":
+        out = Path(args.output) if args.output else None
+        res = export_gif(Path(args.input), output=out, fps=args.fps, width=args.width)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    print(json.dumps(load_json(session_file(), default={"recording": False}), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

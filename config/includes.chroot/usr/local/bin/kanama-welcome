@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Kanama OS Welcome & First-Boot Onboarding Wizard."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    run_cmd,
+    user_config_dir,
+    which_any,
+)
+
+DONE_FLAG = Path.home() / ".config" / "kanama-welcome-done"
+
+APP_BUNDLES: dict[str, dict[str, Any]] = {
+    "everyday": {
+        "label": "Everyday",
+        "description": "Bottles (Windows .exe), Syncthing, and daily Flatpak essentials",
+        "addons": ["bottles", "syncthing"],
+        "flatpaks": ["com.usebottles.bottles", "org.mozilla.Thunderbird"],
+    },
+    "creator": {
+        "label": "Creator",
+        "description": "GIMP, Kdenlive, OBS Studio, and Audacity",
+        "addons": [],
+        "flatpaks": ["org.gimp.GIMP", "org.kde.kdenlive", "com.obsproject.Studio"],
+    },
+    "developer": {
+        "label": "Developer",
+        "description": "VS Code, Podman/Distrobox helpers, and Local AI tools",
+        "addons": ["ollama"],
+        "flatpaks": ["com.visualstudio.code"],
+    },
+    "gaming": {
+        "label": "Gaming",
+        "description": "Bottles, Steam, ProtonUp-Qt, and GameMode/MangoHud",
+        "addons": ["bottles"],
+        "flatpaks": ["com.usebottles.bottles", "com.valvesoftware.Steam", "net.davidotek.pupgui2"],
+    },
+}
+
+
+def _resolve_tool(name: str) -> list[str] | None:
+    local = Path(__file__).resolve().parent / name
+    if local.is_file():
+        if name == "kanama-addons":
+            return [str(local)]
+        return [sys.executable, str(local)]
+    exe = which_any(name)
+    return [exe] if exe else None
+
+
+def onboarding_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "onboarding.json",
+        defaults={
+            "completed": False,
+            "theme": "aura-dark",
+            "layout": "dock",
+            "netguard_enabled": True,
+            "bundles": [],
+            "local_ai_enabled": False,
+        },
+    )
+
+
+def list_app_bundles() -> list[dict[str, Any]]:
+    """Return available first-boot app bundles."""
+    return [{"id": k, **v} for k, v in APP_BUNDLES.items()]
+
+
+def install_app_bundle(bundle_id: str, *, execute: bool = False) -> dict[str, Any]:
+    """Build (and optionally execute) kanama-addons + Flatpak commands for a bundle."""
+    bundle = APP_BUNDLES.get(bundle_id)
+    if not bundle:
+        return {"ok": False, "bundle": bundle_id, "error": "unknown_bundle", "commands": []}
+
+    commands: list[list[str]] = []
+    addons_cmd = _resolve_tool("kanama-addons") or ["kanama-addons"]
+    for addon in bundle.get("addons", []):
+        commands.append([*addons_cmd, addon])
+
+    flatpak = which_any("flatpak") or "flatpak"
+    for app_id in bundle.get("flatpaks", []):
+        commands.append([flatpak, "install", "-y", "flathub", app_id])
+
+    results: list[dict[str, Any]] = []
+    if execute:
+        for cmd in commands:
+            r = run_cmd(cmd, timeout=120.0)
+            results.append({"cmd": cmd, "ok": r.ok, "detail": r.output})
+
+    return {
+        "ok": all(item["ok"] for item in results) if results else True,
+        "bundle": bundle_id,
+        "commands": commands,
+        "results": results,
+    }
+
+
+def get_kdeconnect_status() -> dict[str, Any]:
+    """Query KDE Connect devices and local pairing ID."""
+    cli = which_any("kdeconnect-cli")
+    if not cli:
+        return {"available": False, "devices": [], "my_id": "", "detail": "kdeconnect-cli not installed"}
+
+    id_res = run_cmd([cli, "--my-id"], timeout=3.0)
+    list_res = run_cmd([cli, "--list-devices"], timeout=3.0)
+    devices = [ln.strip() for ln in list_res.stdout.splitlines() if ln.strip()] if list_res.ok else []
+    return {
+        "available": True,
+        "my_id": id_res.stdout.strip() if id_res.ok else "",
+        "devices": devices,
+        "detail": f"{len(devices)} device(s) visible",
+    }
+
+
+def pair_phone_sync(*, launch_app: bool = True) -> dict[str, Any]:
+    """Refresh KDE Connect discovery, optionally open kdeconnect-app, and return QR payload."""
+    status = get_kdeconnect_status()
+    cli = which_any("kdeconnect-cli")
+    if cli:
+        run_cmd([cli, "--refresh"], timeout=3.0)
+
+    app_exe = which_any("kdeconnect-app", "kdeconnect-indicator")
+    launched = False
+    if launch_app and app_exe:
+        subprocess.Popen([app_exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        launched = True
+
+    my_id = status.get("my_id") or "kanama-os"
+    qr_payload = f"kdeconnect://pair/{my_id}"
+    return {
+        "ok": bool(status.get("available") or launched),
+        "launched": launched,
+        "qr_payload": qr_payload,
+        "status": status,
+    }
+
+
+def setup_local_ai(enable: bool, *, install_ollama: bool = False) -> dict[str, Any]:
+    """Configure Local AI (Ollama) preference and inspect/install Ollama via kanama-ai/addons."""
+    cfg = onboarding_store()
+    cfg.set("local_ai_enabled", bool(enable))
+
+    info: dict[str, Any] = {"enabled": bool(enable), "ollama_installed": which_any("ollama") is not None}
+    ai_cmd = _resolve_tool("kanama-ai")
+    if ai_cmd:
+        r = run_cmd([*ai_cmd, "model-info"], timeout=5.0)
+        info["model_info_ok"] = r.ok
+        if r.ok and r.stdout.strip():
+            info["model_info"] = r.stdout.strip()
+
+    if enable and install_ollama and not info["ollama_installed"]:
+        addons_cmd = _resolve_tool("kanama-addons")
+        if addons_cmd:
+            r = run_cmd([*addons_cmd, "ollama"], timeout=120.0)
+            info["install_ok"] = r.ok
+            info["install_detail"] = r.output
+    return info
+
+
+def apply_onboarding_choices(
+    *,
+    theme: str = "aura-dark",
+    layout: str = "dock",
+    enable_netguard: bool = True,
+    bundles: list[str] | None = None,
+    enable_local_ai: bool = False,
+    install_bundles: bool = False,
+) -> dict[str, Any]:
+    """Apply first-boot Aura theme, layout, app bundles, Local AI, and security preferences."""
+    results: list[dict[str, Any]] = []
+    for tool, args in (
+        ("kanama-layout", ["theme", theme]),
+        ("kanama-layout", ["layout", layout]),
+    ):
+        cmd_prefix = _resolve_tool(tool)
+        if cmd_prefix:
+            r = run_cmd([*cmd_prefix, *args], timeout=8.0)
+            results.append({"tool": tool, "ok": r.ok, "detail": r.output})
+
+    if enable_netguard:
+        ng = Path(__file__).resolve().parent / "kanama-netguard"
+        if ng.is_file():
+            results.append({"tool": "kanama-netguard", "ok": True, "detail": "ready"})
+
+    selected_bundles = [b for b in (bundles or []) if b in APP_BUNDLES]
+    bundle_results = [install_app_bundle(b, execute=install_bundles) for b in selected_bundles]
+    ai_status = setup_local_ai(enable_local_ai, install_ollama=install_bundles and enable_local_ai)
+
+    cfg = onboarding_store()
+    cfg.update(
+        {
+            "completed": True,
+            "theme": theme,
+            "layout": layout,
+            "netguard_enabled": enable_netguard,
+            "bundles": selected_bundles,
+            "local_ai_enabled": bool(enable_local_ai),
+        }
+    )
+    DONE_FLAG.parent.mkdir(parents=True, exist_ok=True)
+    DONE_FLAG.touch()
+    return {
+        "completed": True,
+        "theme": theme,
+        "layout": layout,
+        "bundles": selected_bundles,
+        "bundle_results": bundle_results,
+        "local_ai": ai_status,
+        "steps": results,
+    }
+
+
+def launch_gui(*, force: bool = False) -> int:
+    if DONE_FLAG.exists() and not force:
+        return 0
+    try:
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QCheckBox,
+            QComboBox,
+            QHBoxLayout,
+            QLabel,
+            QMainWindow,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(onboarding_store().as_dict(), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QMainWindow()
+    win.setWindowTitle("Welcome to Kanama OS")
+    win.resize(780, 620)
+
+    central = QWidget()
+    win.setCentralWidget(central)
+    root = QVBoxLayout(central)
+    root.setContentsMargins(28, 24, 28, 24)
+    root.setSpacing(12)
+
+    title = QLabel("Welcome to Kanama OS")
+    title.setStyleSheet("font-size: 24px; font-weight: 700;")
+    subtitle = QLabel(
+        "Zero-lag Wayland desktop • Pre-warmed Spatial Hub (Alt+Space) • "
+        "Clipboard Vault (Super+V) • Offline AI Copilot"
+    )
+    root.addWidget(title)
+    root.addWidget(subtitle)
+
+    theme_box = QComboBox()
+    theme_box.addItems(["aura-dark", "aura-light", "midnight-oled"])
+    layout_box = QComboBox()
+    layout_box.addItems(["dock", "classic", "ultrawide"])
+    ng_chk = QCheckBox("Keep Kanama NetGuard tracker & malware blocking enabled")
+    ng_chk.setChecked(True)
+    ai_chk = QCheckBox("Enable 100% Offline Local AI (Ollama via kanama-ai / kanama-addons)")
+    ai_chk.setChecked(False)
+
+    root.addWidget(QLabel("Aura UI Theme:"))
+    root.addWidget(theme_box)
+    root.addWidget(QLabel("Desktop Layout:"))
+    root.addWidget(layout_box)
+
+    root.addWidget(QLabel("App Bundles (Flatpak + Bottles / Add-ons):"))
+    bundle_checks: dict[str, QCheckBox] = {}
+    for b_id, meta in APP_BUNDLES.items():
+        chk = QCheckBox(f"{meta['label']} — {meta['description']}")
+        bundle_checks[b_id] = chk
+        root.addWidget(chk)
+
+    phone_row = QHBoxLayout()
+    phone_status = QLabel(get_kdeconnect_status().get("detail", "KDE Connect ready"))
+    pair_btn = QPushButton("Pair Phone (KDE Connect / QR)")
+    phone_row.addWidget(pair_btn)
+    phone_row.addWidget(phone_status)
+    phone_row.addStretch()
+    root.addLayout(phone_row)
+
+    root.addWidget(ng_chk)
+    root.addWidget(ai_chk)
+    root.addStretch()
+
+    row = QHBoxLayout()
+    ctrl_btn = QPushButton("Open Control Center")
+    finish_btn = QPushButton("Finish Setup")
+    row.addWidget(ctrl_btn)
+    row.addStretch()
+    row.addWidget(finish_btn)
+    root.addLayout(row)
+
+    def _on_pair() -> None:
+        res = pair_phone_sync(launch_app=True)
+        phone_status.setText(f"Pair URI: {res['qr_payload']}")
+
+    pair_btn.clicked.connect(_on_pair)
+    ctrl_btn.clicked.connect(
+        lambda: subprocess.Popen(["kanama-control"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    )
+    finish_btn.clicked.connect(
+        lambda: (
+            apply_onboarding_choices(
+                theme=theme_box.currentText(),
+                layout=layout_box.currentText(),
+                enable_netguard=ng_chk.isChecked(),
+                bundles=[b_id for b_id, chk in bundle_checks.items() if chk.isChecked()],
+                enable_local_ai=ai_chk.isChecked(),
+                install_bundles=True,
+            ),
+            win.close(),
+        )
+    )
+
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Welcome to Kanama OS.")
+    parser.add_argument("--force", action="store_true", help="Show even if already completed")
+    parser.add_argument("--status", action="store_true", help="Print onboarding status JSON")
+    parser.add_argument("--apply-defaults", action="store_true", help="Apply default Aura Dark + Dock setup")
+    parser.add_argument("--pair-phone", action="store_true", help="Trigger KDE Connect phone pairing and print QR URI")
+    args = parser.parse_args()
+
+    if args.status:
+        print(json.dumps(onboarding_store().as_dict(), indent=2))
+        return 0
+    if args.pair_phone:
+        print(json.dumps(pair_phone_sync(launch_app=False), indent=2))
+        return 0
+    if args.apply_defaults:
+        print(json.dumps(apply_onboarding_choices(), indent=2))
+        return 0
+    return launch_gui(force=args.force)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Kanama Search: <15 ms SQLite FTS5 desktop search and low-priority background RAG indexer."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    daemon_request,
+    ensure_dir,
+    user_cache_dir,
+)
+
+TEXT_EXTS = {
+    ".txt", ".md", ".markdown", ".py", ".js", ".ts", ".json", ".yaml",
+    ".yml", ".toml", ".sh", ".conf", ".ini", ".csv", ".log", ".qml", ".html",
+}
+
+SETTINGS_ENTRIES = [
+    ("kanama-control://appearance", "Aura Theme & Layout", "setting", "aura dark light midnight oled dock classic ultrawide wallpaper accent"),
+    ("kanama-control://mode", "Focus, Night Light & Soundscapes", "setting", "focus dnd night light eye care pomodoro rain ambient"),
+    ("kanama-control://shield", "Kanama Shield & USBGuard", "setting", "security firewall ufw apparmor usbguard lockdown audit"),
+    ("kanama-control://netguard", "Kanama NetGuard Blocker", "setting", "adblock tracker malware hosts allowlist denylist"),
+    ("kanama-control://vault", "Kanama Vault & Pass", "setting", "encrypted folder gocryptfs keepassxc autolock"),
+    ("kanama-control://timevault", "Kanama TimeVault Snapshots", "setting", "btrfs timeshift backup restore rollback snapshot"),
+    ("kanama-control://power", "Kanama Power & Battery", "setting", "battery charge limit 80 thermal performance powersave"),
+    ("kanama-control://drop", "Kanama Drop & Continuity", "setting", "lan file transfer qr android scrcpy kde connect"),
+    ("kanama-control://gaming", "Kanama GameBoost", "setting", "gamemode mangohud fps shader bottles exe"),
+]
+
+
+def default_db_path() -> Path:
+    return user_cache_dir() / "search.db"
+
+
+def default_rag_roots() -> list[Path]:
+    return [
+        Path.home() / "Documents",
+        Path.home() / "Notes",
+        Path.home() / "Desktop",
+    ]
+
+
+def _open_db(db_path: Path | None = None) -> sqlite3.Connection:
+    path = db_path or default_db_path()
+    ensure_dir(path.parent)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS search_meta (
+            path TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            mtime REAL NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+            title, path, kind, body, tokenize='unicode61'
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5(
+            path, title, chunk_idx, content, tokenize='unicode61'
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def chunk_text(text: str, *, chunk_size: int = 600, overlap: int = 100) -> list[str]:
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= chunk_size:
+        return [cleaned]
+    chunks: list[str] = []
+    step = max(100, chunk_size - overlap)
+    for start in range(0, len(cleaned), step):
+        piece = cleaned[start : start + chunk_size].strip()
+        if piece:
+            chunks.append(piece)
+        if start + chunk_size >= len(cleaned):
+            break
+    return chunks
+
+
+def _sanitize_fts_query(query: str) -> str:
+    tokens = [re.sub(r"[^\w.-]", "", t) for t in query.strip().split()]
+    tokens = [t for t in tokens if t]
+    return " AND ".join(f"{t}*" for t in tokens)
+
+
+def index_roots(
+    roots: list[Path] | None = None,
+    *,
+    db_path: Path | None = None,
+    include_settings: bool = True,
+) -> dict[str, Any]:
+    """Incrementally index files, settings, and RAG document chunks into SQLite FTS5."""
+    scan_roots = roots if roots is not None else default_rag_roots()
+    conn = _open_db(db_path)
+    indexed_files = 0
+    indexed_chunks = 0
+    skipped = 0
+
+    try:
+        if include_settings:
+            for path, title, kind, body in SETTINGS_ENTRIES:
+                conn.execute("DELETE FROM search_fts WHERE path = ?", (path,))
+                conn.execute(
+                    "INSERT INTO search_fts (title, path, kind, body) VALUES (?, ?, ?, ?)",
+                    (title, path, kind, body),
+                )
+                conn.execute(
+                    "INSERT INTO search_meta (path, title, kind, mtime) VALUES (?, ?, ?, 0) "
+                    "ON CONFLICT(path) DO UPDATE SET title=excluded.title",
+                    (path, title, kind),
+                )
+
+        for root in scan_roots:
+            if not root.is_dir():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                for fname in filenames:
+                    if fname.startswith("."):
+                        continue
+                    fpath = Path(dirpath) / fname
+                    try:
+                        st = fpath.stat()
+                    except OSError:
+                        continue
+                    if st.st_size > 2 * 1024 * 1024:
+                        continue
+
+                    row = conn.execute(
+                        "SELECT mtime FROM search_meta WHERE path = ?",
+                        (str(fpath),),
+                    ).fetchone()
+                    if row is not None and abs(float(row["mtime"]) - st.st_mtime) < 0.01:
+                        skipped += 1
+                        continue
+
+                    body = ""
+                    if fpath.suffix.lower() in TEXT_EXTS:
+                        try:
+                            body = fpath.read_text(encoding="utf-8", errors="replace")[:50000]
+                        except OSError:
+                            body = ""
+
+                    conn.execute("DELETE FROM search_fts WHERE path = ?", (str(fpath),))
+                    conn.execute(
+                        "INSERT INTO search_fts (title, path, kind, body) VALUES (?, ?, ?, ?)",
+                        (fpath.name, str(fpath), "file", body[:8000]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO search_meta (path, title, kind, mtime)
+                        VALUES (?, ?, 'file', ?)
+                        ON CONFLICT(path) DO UPDATE SET
+                            title=excluded.title,
+                            mtime=excluded.mtime
+                        """,
+                        (str(fpath), fpath.name, st.st_mtime),
+                    )
+                    indexed_files += 1
+
+                    if body:
+                        conn.execute("DELETE FROM rag_fts WHERE path = ?", (str(fpath),))
+                        for idx, piece in enumerate(chunk_text(body)):
+                            conn.execute(
+                                "INSERT INTO rag_fts (path, title, chunk_idx, content) VALUES (?, ?, ?, ?)",
+                                (str(fpath), fpath.name, str(idx), piece),
+                            )
+                            indexed_chunks += 1
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "indexed_files": indexed_files,
+        "indexed_chunks": indexed_chunks,
+        "skipped_unchanged": skipped,
+    }
+
+
+def query_fts(
+    query: str,
+    *,
+    limit: int = 15,
+    kind: str | None = None,
+    db_path: Path | None = None,
+    use_daemon: bool = True,
+) -> list[dict[str, Any]]:
+    """Query kanama-daemon FTS5 (or local search.db directly) in <15 ms."""
+    if use_daemon and db_path is None:
+        d_res = daemon_request(
+            "search.query",
+            {"query": query, "limit": limit, "kind": kind},
+            timeout=0.35,
+        )
+        if d_res.get("ok") and d_res.get("results"):
+            return list(d_res["results"])
+
+    fts_q = _sanitize_fts_query(query)
+    if not fts_q:
+        return []
+    path = db_path or default_db_path()
+    if not path.is_file():
+        return []
+
+    conn = _open_db(path)
+    try:
+        if kind and kind != "all":
+            rows = conn.execute(
+                """
+                SELECT title, path, kind, bm25(search_fts) AS rank
+                FROM search_fts
+                WHERE search_fts MATCH ? AND kind = ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                (fts_q, kind, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT title, path, kind, bm25(search_fts) AS rank
+                FROM search_fts
+                WHERE search_fts MATCH ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                (fts_q, limit),
+            ).fetchall()
+        return [
+            {
+                "title": r["title"],
+                "path": r["path"],
+                "kind": r["kind"],
+                "score": round(-float(r["rank"]), 4),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def query_rag(
+    query: str,
+    *,
+    limit: int = 5,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve top Private Document RAG chunks matching query."""
+    fts_q = _sanitize_fts_query(query)
+    if not fts_q:
+        return []
+    path = db_path or default_db_path()
+    if not path.is_file():
+        return []
+    conn = _open_db(path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT path, title, chunk_idx, content, bm25(rag_fts) AS rank
+            FROM rag_fts
+            WHERE rag_fts MATCH ?
+            ORDER BY rank
+            LIMIT ?
+            """,
+            (fts_q, limit),
+        ).fetchall()
+        return [
+            {
+                "path": r["path"],
+                "title": r["title"],
+                "chunk_idx": int(r["chunk_idx"]),
+                "content": r["content"],
+                "score": round(-float(r["rank"]), 4),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    path: str
+    name: str
+    score: int
+    snippet: str = ""
+
+
+def search_files(
+    query: str,
+    roots: list[Path] | Path | None = None,
+    limit: int = 15,
+) -> list[SearchHit]:
+    """Direct filesystem search (preserved for unit tests & unindexed fallback)."""
+    tokens = [t for t in query.strip().lower().split() if t]
+    if not tokens:
+        return []
+    if roots is None:
+        search_roots = [Path.home()]
+    elif isinstance(roots, (list, tuple)):
+        search_roots = list(roots)
+    else:
+        search_roots = [roots]
+
+    hits: list[SearchHit] = []
+    for search_root in search_roots:
+        if not search_root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(search_root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                fpath = Path(dirpath) / fname
+                fname_lower = fname.lower()
+                text = ""
+                if fpath.suffix.lower() in TEXT_EXTS:
+                    try:
+                        if fpath.stat().st_size <= 512 * 1024:
+                            text = fpath.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        text = ""
+                text_lower = text.lower()
+                combined = f"{fname_lower}\n{text_lower}"
+                if not all(tok in combined for tok in tokens):
+                    continue
+
+                score = sum(10 for tok in tokens if tok in fname_lower) + sum(
+                    5 for tok in tokens if tok in text_lower
+                )
+                snippet = ""
+                for tok in tokens:
+                    idx = text_lower.find(tok)
+                    if idx >= 0:
+                        start = max(0, idx - 30)
+                        snippet = text[start : idx + len(tok) + 50].replace("\n", " ").strip()
+                        break
+                hits.append(SearchHit(path=str(fpath), name=fname, score=score, snippet=snippet))
+    hits.sort(key=lambda item: (-item.score, item.name))
+    return hits[:limit]
+
+
+def main() -> int:
+    # Support positional query: kanama-search "my query"
+    if len(sys.argv) >= 2 and sys.argv[1] not in ("query", "index", "rag", "watch", "-h", "--help"):
+        q = " ".join(sys.argv[1:])
+        hits = query_fts(q) or [asdict(h) for h in search_files(q)]
+        print(json.dumps(hits, indent=2))
+        return 0
+
+    parser = argparse.ArgumentParser(description="Kanama OS FTS5 Search & Background RAG Indexer.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_q = sub.add_parser("query", help="Search FTS5 index")
+    p_q.add_argument("text")
+    p_q.add_argument("--kind", default="all", choices=["all", "file", "app", "setting"])
+    p_q.add_argument("--limit", type=int, default=15)
+
+    p_idx = sub.add_parser("index", help="Index documents and settings into FTS5 + RAG")
+    p_idx.add_argument("--roots", nargs="*", default=None)
+
+    p_rag = sub.add_parser("rag", help="Query Private Document RAG chunks")
+    p_rag.add_argument("text")
+    p_rag.add_argument("--limit", type=int, default=5)
+
+    p_watch = sub.add_parser("watch", help="Run low-priority incremental indexing loop")
+    p_watch.add_argument("--interval", type=int, default=30)
+
+    args = parser.parse_args()
+    cmd = args.cmd or "index"
+
+    if cmd == "query":
+        hits = query_fts(args.text, limit=args.limit, kind=args.kind)
+        if not hits and args.kind in ("all", "file"):
+            hits = [asdict(h) for h in search_files(args.text, limit=args.limit)]
+        print(json.dumps(hits, indent=2))
+        return 0
+    if cmd == "rag":
+        print(json.dumps(query_rag(args.text, limit=args.limit), indent=2))
+        return 0
+    if cmd == "watch":
+        while True:
+            index_roots()
+            time.sleep(max(5, args.interval))
+
+    roots = [Path(r) for r in args.roots] if getattr(args, "roots", None) else None
+    print(json.dumps(index_roots(roots), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

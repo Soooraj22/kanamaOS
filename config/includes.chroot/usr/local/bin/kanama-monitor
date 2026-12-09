@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Kanama Monitor: live CPU/GPU/RAM/ZRAM/Disk/Net/Battery graphs, process manager, and startup manager."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    collect_snapshot,
+    daemon_request,
+    ensure_dir,
+    read_top_processes,
+    run_cmd,
+    which_any,
+)
+
+
+def get_telemetry_stats() -> dict[str, Any]:
+    d_res = daemon_request("telemetry.get", timeout=0.3)
+    if d_res.get("ok") and isinstance(d_res.get("telemetry"), dict):
+        return dict(d_res["telemetry"])
+    return collect_snapshot(top_n=25)
+
+
+def list_processes(query: str = "", limit: int = 30) -> list[dict[str, Any]]:
+    procs = read_top_processes(limit=200)
+    q = query.strip().lower()
+    if q:
+        procs = [p for p in procs if q in str(p.get("name", "")).lower() or q == str(p.get("pid", ""))]
+    return procs[:limit]
+
+
+def signal_process(pid: int, sig: signal.Signals) -> dict[str, Any]:
+    if pid <= 1:
+        raise ValueError("Refusing to signal PID <= 1.")
+    try:
+        os.kill(pid, sig)
+        return {"ok": True, "pid": pid, "signal": sig.name}
+    except OSError as exc:
+        return {"ok": False, "pid": pid, "error": str(exc)}
+
+
+def renice_process(pid: int, nice_value: int) -> dict[str, Any]:
+    if pid <= 1:
+        raise ValueError("Refusing to renice PID <= 1.")
+    val = max(-20, min(19, int(nice_value)))
+    renice = which_any("renice")
+    if not renice:
+        return {"ok": False, "error": "renice not installed"}
+    res = run_cmd([renice, "-n", str(val), "-p", str(pid)], timeout=5.0)
+    return {"ok": res.ok, "pid": pid, "nice": val, "detail": res.output}
+
+
+def list_startup_apps(autostart_dirs: tuple[Path, ...] | None = None) -> list[dict[str, Any]]:
+    dirs = autostart_dirs or (
+        Path("/etc/xdg/autostart"),
+        Path.home() / ".config" / "autostart",
+    )
+    entries: dict[str, dict[str, Any]] = {}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.desktop")):
+            text = f.read_text(encoding="utf-8", errors="replace")
+            name = f.stem
+            hidden = False
+            exec_cmd = ""
+            for line in text.splitlines():
+                if line.startswith("Name="):
+                    name = line.split("=", 1)[1].strip()
+                elif line.startswith("Exec="):
+                    exec_cmd = line.split("=", 1)[1].strip()
+                elif line.startswith("Hidden="):
+                    hidden = line.split("=", 1)[1].strip().lower() == "true"
+            entries[f.stem] = {
+                "id": f.stem,
+                "name": name,
+                "exec": exec_cmd,
+                "enabled": not hidden,
+                "path": str(f),
+            }
+    return sorted(entries.values(), key=lambda e: e["name"].lower())
+
+
+def toggle_startup_app(
+    app_id: str,
+    enabled: bool,
+    *,
+    user_autostart_dir: Path | None = None,
+) -> dict[str, Any]:
+    target_dir = ensure_dir(user_autostart_dir or (Path.home() / ".config" / "autostart"))
+    dest = target_dir / f"{app_id}.desktop"
+    if not dest.is_file():
+        sys_file = Path("/etc/xdg/autostart") / f"{app_id}.desktop"
+        if sys_file.is_file():
+            dest.write_text(sys_file.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+        else:
+            dest.write_text(f"[Desktop Entry]\nType=Application\nName={app_id}\n", encoding="utf-8")
+
+    lines = dest.read_text(encoding="utf-8", errors="replace").splitlines()
+    out_lines: list[str] = []
+    found_hidden = False
+    for line in lines:
+        if line.startswith("Hidden="):
+            out_lines.append(f"Hidden={'false' if enabled else 'true'}")
+            found_hidden = True
+        else:
+            out_lines.append(line)
+    if not found_hidden:
+        out_lines.append(f"Hidden={'false' if enabled else 'true'}")
+    dest.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return {"id": app_id, "enabled": enabled, "path": str(dest)}
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtCore import QTimer  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QLineEdit,
+            QPushButton,
+            QTableWidget,
+            QTableWidgetItem,
+            QTabWidget,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(get_telemetry_stats(), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama Task & Resource Studio")
+    win.resize(780, 520)
+    layout = QVBoxLayout(win)
+
+    summary = QLabel("Loading telemetry…")
+    summary.setStyleSheet("font-size: 14px; font-weight: 600;")
+    layout.addWidget(summary)
+
+    tabs = QTabWidget()
+    proc_tab = QWidget()
+    proc_layout = QVBoxLayout(proc_tab)
+    search = QLineEdit()
+    search.setPlaceholderText("Filter processes…")
+    proc_layout.addWidget(search)
+
+    table = QTableWidget(0, 4)
+    table.setHorizontalHeaderLabels(["PID", "Name", "State", "RSS (MB)"])
+    proc_layout.addWidget(table)
+
+    btn_row = QHBoxLayout()
+    end_btn = QPushButton("End (SIGTERM)")
+    kill_btn = QPushButton("Kill (SIGKILL)")
+    btn_row.addWidget(end_btn)
+    btn_row.addWidget(kill_btn)
+    proc_layout.addLayout(btn_row)
+    tabs.addTab(proc_tab, "Processes")
+    layout.addWidget(tabs)
+
+    def _refresh() -> None:
+        stats = get_telemetry_stats()
+        mem = stats.get("memory", {})
+        summary.setText(
+            f"RAM: {mem.get('used_mb', 0):.0f}/{mem.get('total_mb', 0):.0f} MB ({mem.get('percent', 0)}%)  "
+            f"|  ZRAM Ratio: {mem.get('zram_ratio', 0)}x"
+        )
+        procs = list_processes(query=search.text(), limit=25)
+        table.setRowCount(len(procs))
+        for r, p in enumerate(procs):
+            table.setItem(r, 0, QTableWidgetItem(str(p["pid"])))
+            table.setItem(r, 1, QTableWidgetItem(str(p["name"])))
+            table.setItem(r, 2, QTableWidgetItem(str(p["state"])))
+            table.setItem(r, 3, QTableWidgetItem(str(p["rss_mb"])))
+
+    def _selected_pid() -> int | None:
+        row = table.currentRow()
+        if row < 0:
+            return None
+        item = table.item(row, 0)
+        return int(item.text()) if item else None
+
+    end_btn.clicked.connect(lambda: signal_process(_selected_pid() or 0, signal.SIGTERM) if _selected_pid() else None)
+    kill_btn.clicked.connect(lambda: signal_process(_selected_pid() or 0, signal.SIGKILL) if _selected_pid() else None)
+
+    timer = QTimer(win)
+    timer.timeout.connect(_refresh)
+    timer.start(2000)
+    _refresh()
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Task & Resource Studio.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("stats", help="Show live telemetry snapshot")
+    p_pr = sub.add_parser("procs", help="List top processes")
+    p_pr.add_argument("--query", default="")
+    p_pr.add_argument("--limit", type=int, default=30)
+
+    p_end = sub.add_parser("end", help="Send SIGTERM to PID")
+    p_end.add_argument("pid", type=int)
+
+    p_kill = sub.add_parser("kill", help="Send SIGKILL to PID")
+    p_kill.add_argument("pid", type=int)
+
+    p_ren = sub.add_parser("renice", help="Renice a process")
+    p_ren.add_argument("pid", type=int)
+    p_ren.add_argument("nice", type=int)
+
+    p_st = sub.add_parser("startup", help="Manage startup applications")
+    p_st.add_argument("action", choices=["list", "enable", "disable"])
+    p_st.add_argument("app_id", nargs="?", default=None)
+
+    sub.add_parser("gui", help="Open Task & Resource Studio GUI")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "stats"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "procs":
+        print(json.dumps({"processes": list_processes(args.query, args.limit)}, indent=2))
+        return 0
+    if cmd == "end":
+        res = signal_process(args.pid, signal.SIGTERM)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "kill":
+        res = signal_process(args.pid, signal.SIGKILL)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "renice":
+        res = renice_process(args.pid, args.nice)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "startup":
+        if args.action == "list":
+            print(json.dumps({"startup_apps": list_startup_apps()}, indent=2))
+            return 0
+        if not args.app_id:
+            raise SystemExit("app_id required for enable/disable")
+        print(json.dumps(toggle_startup_app(args.app_id, args.action == "enable"), indent=2))
+        return 0
+
+    print(json.dumps(get_telemetry_stats(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

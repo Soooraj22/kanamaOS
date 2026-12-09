@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Kanama Spotlight & Spatial Hub: <15 ms daemon search, instant tools, and OS launcher."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import colorsys
+import json
+import math
+import operator
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    collect_snapshot,
+    daemon_request,
+    run_cmd,
+    which_any,
+)
+
+QML_PATH = Path("/usr/local/share/kanama/SpatialHub.qml")
+
+
+def resolve_qml_path() -> Path | None:
+    """Locate SpatialHub.qml in installed prefix or repo-relative share dir."""
+    local_qml = Path(__file__).resolve().parent.parent / "share" / "kanama" / "SpatialHub.qml"
+    for candidate in (QML_PATH, local_qml):
+        if candidate.is_file():
+            return candidate
+    return None
+
+ACTIONS: list[tuple[str, str, list[str]]] = [
+    ("Focus Mode (Do Not Disturb)", "mode", ["kanama-mode", "focus"]),
+    ("Performance / Game Mode", "mode", ["kanama-mode", "performance"]),
+    ("Balanced Mode", "mode", ["kanama-mode", "balanced"]),
+    ("Battery Saver Mode", "mode", ["kanama-mode", "powersave"]),
+    ("Open Visual Clipboard Vault", "app", ["kanama-clip", "gui"]),
+    ("Open Workspace Canvas", "app", ["kanama-canvas", "gui"]),
+    ("Open Magnetic SnapZones", "app", ["kanama-snapzones", "gui"]),
+    ("Take Region Screenshot", "app", ["kanama-capture", "shot", "region"]),
+    ("Run System Health (Kanama Doctor)", "term", ["kanama-doctor"]),
+    ("Kanama Shield Security Audit", "term", ["kanama-shield", "audit"]),
+    ("Open Control Center", "app", ["kanama-control"]),
+    ("Floating Dock Layout", "app", ["kanama-layout", "layout", "dock"]),
+    ("Ultrawide Layout", "app", ["kanama-layout", "layout", "ultrawide"]),
+]
+
+_BIN_OPS: dict[type[ast.operator], Any] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_UNARY_OPS: dict[type[ast.unaryop], Any] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_MATH_FUNCS: dict[str, Any] = {
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "log": math.log10,
+    "ln": math.log,
+    "abs": abs,
+    "round": round,
+}
+_MATH_CONSTS: dict[str, float] = {"pi": math.pi, "e": math.e}
+
+_UNIT_FACTORS: dict[tuple[str, str], float] = {
+    ("km", "mi"): 0.621371, ("km", "miles"): 0.621371,
+    ("mi", "km"): 1.60934, ("miles", "km"): 1.60934,
+    ("m", "ft"): 3.28084, ("ft", "m"): 0.3048,
+    ("cm", "in"): 0.393701, ("in", "cm"): 2.54,
+    ("kg", "lb"): 2.20462, ("kg", "lbs"): 2.20462,
+    ("lb", "kg"): 0.453592, ("lbs", "kg"): 0.453592,
+    ("gb", "mb"): 1024.0, ("mb", "gb"): 1 / 1024.0,
+    ("tb", "gb"): 1024.0, ("gb", "tb"): 1 / 1024.0,
+}
+
+_FX_USD_BASE: dict[str, float] = {
+    "USD": 1.0, "EUR": 0.92, "GBP": 0.79, "INR": 84.0,
+    "JPY": 152.0, "CAD": 1.39, "AUD": 1.53, "CHF": 0.88,
+}
+
+_TZ_OFFSETS_MIN: dict[str, int] = {
+    "UTC": 0, "GMT": 0, "EST": -300, "EDT": -240, "PST": -480, "PDT": -420,
+    "CET": 60, "CEST": 120, "IST": 330, "JST": 540, "AEST": 600,
+}
+
+
+def safe_eval_math(expr: str) -> float | None:
+    """Safely evaluate an arithmetic expression via Python AST (no eval)."""
+    cleaned = expr.strip().lstrip("=").strip()
+    if not cleaned or len(cleaned) > 120:
+        return None
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.Name) and node.id.lower() in _MATH_CONSTS:
+            return _MATH_CONSTS[node.id.lower()]
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            left, right = _eval(node.left), _eval(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+                raise ValueError("exponent too large")
+            return float(_BIN_OPS[type(node.op)](left, right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+            return float(_UNARY_OPS[type(node.op)](_eval(node.operand)))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            fn = _MATH_FUNCS.get(node.func.id.lower())
+            if fn and len(node.args) == 1:
+                return float(fn(_eval(node.args[0])))
+        raise ValueError("unsupported expression")
+
+    try:
+        val = _eval(tree)
+        if math.isfinite(val):
+            return round(val, 6)
+    except Exception:
+        return None
+    return None
+
+
+def convert_units_or_currency(query: str) -> dict[str, Any] | None:
+    """Convert units, temperatures, currencies, or timezones."""
+    m = re.match(
+        r"^\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z]+)\s+(?:to|in)\s+([a-zA-Z]+)\s*$",
+        query,
+    )
+    if m:
+        val = float(m.group(1))
+        src, dst = m.group(2).lower(), m.group(3).lower()
+        if src in ("c", "celsius") and dst in ("f", "fahrenheit"):
+            out = round((val * 9.0 / 5.0) + 32.0, 2)
+            return {"kind": "unit", "title": f"{out} °F", "detail": f"{val} °C = {out} °F"}
+        if src in ("f", "fahrenheit") and dst in ("c", "celsius"):
+            out = round((val - 32.0) * 5.0 / 9.0, 2)
+            return {"kind": "unit", "title": f"{out} °C", "detail": f"{val} °F = {out} °C"}
+        if (src, dst) in _UNIT_FACTORS:
+            out = round(val * _UNIT_FACTORS[(src, dst)], 4)
+            return {"kind": "unit", "title": f"{out} {dst}", "detail": f"{val} {src} = {out} {dst}"}
+        s_cur, d_cur = src.upper(), dst.upper()
+        if s_cur in _FX_USD_BASE and d_cur in _FX_USD_BASE:
+            out = round((val / _FX_USD_BASE[s_cur]) * _FX_USD_BASE[d_cur], 2)
+            return {"kind": "currency", "title": f"{out} {d_cur}", "detail": f"{val} {s_cur} ≈ {out} {d_cur} (offline ref)"}
+
+    tz_m = re.match(
+        r"^\s*(\d{1,2}):(\d{2})\s+([a-zA-Z]+)\s+(?:to|in)\s+([a-zA-Z]+)\s*$",
+        query,
+    )
+    if tz_m:
+        hh, mm = int(tz_m.group(1)), int(tz_m.group(2))
+        s_tz, d_tz = tz_m.group(3).upper(), tz_m.group(4).upper()
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and s_tz in _TZ_OFFSETS_MIN and d_tz in _TZ_OFFSETS_MIN:
+            dt = datetime(2026, 1, 1, hh, mm, tzinfo=timezone(timedelta(minutes=_TZ_OFFSETS_MIN[s_tz])))
+            converted = dt.astimezone(timezone(timedelta(minutes=_TZ_OFFSETS_MIN[d_tz])))
+            return {
+                "kind": "timezone",
+                "title": f"{converted.strftime('%H:%M')} {d_tz}",
+                "detail": f"{hh:02d}:{mm:02d} {s_tz} = {converted.strftime('%H:%M')} {d_tz}",
+            }
+    return None
+
+
+def convert_color(query: str) -> dict[str, Any] | None:
+    """Convert #RRGGBB hex <-> RGB / HSL."""
+    s = query.strip()
+    hex_m = re.match(r"^#([0-9a-fA-F]{6})$", s)
+    if hex_m:
+        hx = hex_m.group(1).upper()
+        r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+        h, l, sat = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        return {
+            "kind": "color",
+            "title": f"rgb({r}, {g}, {b})",
+            "detail": f"#{hx} • hsl({round(h * 360)}, {round(sat * 100)}%, {round(l * 100)}%)",
+        }
+    rgb_m = re.match(r"^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$", s, re.IGNORECASE)
+    if rgb_m:
+        r, g, b = [max(0, min(255, int(rgb_m.group(i)))) for i in (1, 2, 3)]
+        hx = f"#{r:02X}{g:02X}{b:02X}"
+        return {"kind": "color", "title": hx, "detail": f"rgb({r}, {g}, {b}) -> {hx}"}
+    return None
+
+
+def read_telemetry_summary() -> str:
+    d_res = daemon_request("telemetry.get", timeout=0.25)
+    snap = d_res.get("telemetry") if d_res.get("ok") else collect_snapshot(top_n=0)
+    mem = snap.get("memory", {})
+    disk = snap.get("disk_usage", {})
+    return f"RAM: {mem.get('percent', 0):.0f}%  •  Disk Free: {disk.get('free_gb', 0):.1f} GB"
+
+
+def query_spotlight(query: str, *, limit: int = 15) -> dict[str, Any]:
+    """Run instant tools + daemon FTS5/apps + action matching for a Spotlight query."""
+    q = query.strip()
+    instant: dict[str, Any] | None = None
+
+    if q:
+        instant = convert_color(q) or convert_units_or_currency(q)
+        if instant is None and re.search(r"[\d+\-*/()]", q):
+            val = safe_eval_math(q)
+            if val is not None:
+                display = int(val) if val == int(val) else val
+                instant = {"kind": "calculator", "title": f"= {display}", "detail": f"{q} = {display}"}
+
+    results: list[dict[str, Any]] = []
+    if instant:
+        results.append({"kind": instant["kind"], "title": instant["title"], "path": instant["detail"], "cmd": []})
+
+    q_lower = q.lower()
+    for label, kind, cmd in ACTIONS:
+        if not q_lower or q_lower in label.lower() or q_lower in kind:
+            results.append({"kind": kind, "title": label, "path": " ".join(cmd), "cmd": cmd})
+
+    if q:
+        apps_res = daemon_request("apps.search", {"query": q, "limit": 8}, timeout=0.25)
+        if apps_res.get("ok"):
+            for app in apps_res.get("apps", []):
+                results.append(
+                    {"kind": "app", "title": app["name"], "path": app.get("exec", ""), "cmd": [app.get("exec", "").split()[0]]}
+                )
+        fts_res = daemon_request("search.query", {"query": q, "limit": 8}, timeout=0.25)
+        if fts_res.get("ok"):
+            for hit in fts_res.get("results", []):
+                results.append({"kind": hit.get("kind", "file"), "title": hit["title"], "path": hit["path"], "cmd": ["xdg-open", hit["path"]]})
+
+    return {"query": q, "instant": instant, "results": results[:limit]}
+
+
+class HubBridgeState:
+    """Testable controller backing SpatialHub.qml's kanamaBridge context object."""
+
+    def __init__(self) -> None:
+        self.telemetry: str = read_telemetry_summary()
+        self.instant_result: str = ""
+        self.results: list[dict[str, Any]] = []
+        self.items: list[str] = []
+        self.filter("")
+
+    def filter(self, text: str) -> None:
+        data = query_spotlight(text)
+        self.results = list(data.get("results", []))
+        instant = data.get("instant")
+        self.instant_result = instant["title"] if isinstance(instant, dict) and "title" in instant else ""
+        self.items = [f"[{item['kind']}]  {item['title']}  —  {item['path']}" for item in self.results]
+
+    def run_index(self, index: int, _text: str = "") -> list[str]:
+        if not self.results:
+            return []
+        idx = index if 0 <= index < len(self.results) else 0
+        cmd = list(self.results[idx].get("cmd") or [])
+        if cmd:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return cmd
+
+    def set_mode(self, mode: str) -> list[str]:
+        cmd = ["kanama-mode", mode]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return cmd
+
+
+def _launch_qml_gui(qml_path: Path) -> int | None:
+    """Attempt to launch SpatialHub.qml via QQmlApplicationEngine; return None to fall back."""
+    try:
+        from PyQt6.QtCore import QObject, QUrl, pyqtProperty, pyqtSignal, pyqtSlot  # type: ignore[import-not-found]
+        from PyQt6.QtQml import QQmlApplicationEngine  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import QApplication  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    class KanamaQmlBridge(QObject):
+        telemetryChanged = pyqtSignal()
+        instantResultChanged = pyqtSignal()
+        itemsChanged = pyqtSignal()
+
+        def __init__(self, state: HubBridgeState, app_ref: QApplication) -> None:
+            super().__init__()
+            self._state = state
+            self._app = app_ref
+
+        @pyqtProperty(str, notify=telemetryChanged)
+        def telemetry(self) -> str:
+            return self._state.telemetry
+
+        @pyqtProperty(str, notify=instantResultChanged)
+        def instantResult(self) -> str:
+            return self._state.instant_result
+
+        @pyqtProperty("QStringList", notify=itemsChanged)
+        def items(self) -> list[str]:
+            return self._state.items
+
+        @pyqtSlot(str)
+        def filter(self, text: str) -> None:
+            self._state.filter(text)
+            self.instantResultChanged.emit()
+            self.itemsChanged.emit()
+
+        @pyqtSlot(int, str)
+        def runIndex(self, index: int, text: str) -> None:
+            if self._state.run_index(index, text):
+                self._app.quit()
+
+        @pyqtSlot(str)
+        def setMode(self, mode: str) -> None:
+            self._state.set_mode(mode)
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    engine = QQmlApplicationEngine()
+    bridge = KanamaQmlBridge(HubBridgeState(), app)
+    engine.rootContext().setContextProperty("kanamaBridge", bridge)
+    engine.load(QUrl.fromLocalFile(str(qml_path)))
+    if not engine.rootObjects():
+        return None
+    return app.exec()
+
+
+def _launch_widgets_gui() -> int:
+    try:
+        from PyQt6.QtCore import Qt  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QLineEdit,
+            QListWidget,
+            QListWidgetItem,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(query_spotlight(""), indent=2))
+        return 0
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowTitle("Kanama Spatial Hub")
+    win.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+    win.resize(660, 460)
+
+    root = QVBoxLayout(win)
+    header = QHBoxLayout()
+    title = QLabel("◆ Kanama Spatial Hub")
+    title.setStyleSheet("font-size: 16px; font-weight: 700; color: #38bdf8;")
+    tel = QLabel(read_telemetry_summary())
+    tel.setStyleSheet("font-size: 12px; color: #94a3b8;")
+    header.addWidget(title)
+    header.addStretch()
+    header.addWidget(tel)
+    root.addLayout(header)
+
+    search = QLineEdit()
+    search.setPlaceholderText("Search apps, files, settings, math (=2+2), units (10 km to mi), #hex…")
+    root.addWidget(search)
+
+    lst = QListWidget()
+    root.addWidget(lst)
+
+    def _refresh(text: str = "") -> None:
+        lst.clear()
+        data = query_spotlight(text)
+        for item in data["results"]:
+            li = QListWidgetItem(f"[{item['kind']}]  {item['title']}  —  {item['path']}")
+            li.setData(Qt.ItemDataRole.UserRole, item)
+            lst.addItem(li)
+
+    def _run() -> None:
+        cur = lst.currentItem() or (lst.item(0) if lst.count() > 0 else None)
+        if not cur:
+            return
+        item = cur.data(Qt.ItemDataRole.UserRole)
+        cmd = item.get("cmd") or []
+        if cmd:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            win.close()
+
+    search.textChanged.connect(_refresh)
+    search.returnPressed.connect(_run)
+    _refresh()
+    win.show()
+    return app.exec()
+
+
+def launch_gui() -> int:
+    qml_path = resolve_qml_path()
+    if qml_path is not None:
+        rc = _launch_qml_gui(qml_path)
+        if rc is not None:
+            return rc
+    return _launch_widgets_gui()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama Spotlight & Spatial Hub.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_q = sub.add_parser("query", help="Query Spotlight & instant tools")
+    p_q.add_argument("text")
+    p_q.add_argument("--limit", type=int, default=15)
+
+    sub.add_parser("gui", help="Launch Spatial Hub GUI")
+
+    args = parser.parse_args()
+    if args.cmd == "query":
+        print(json.dumps(query_spotlight(args.text, limit=args.limit), indent=2))
+        return 0
+    return launch_gui()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

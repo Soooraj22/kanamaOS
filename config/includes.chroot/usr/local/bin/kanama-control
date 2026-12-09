@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Kanama Control Center: unified sidebar system, security, AI, and Aura UI control center."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    collect_snapshot,
+    daemon_request,
+    load_json,
+    run_cmd,
+    user_config_dir,
+    which_any,
+)
+
+SECTIONS: list[dict[str, Any]] = [
+    {
+        "id": "overview",
+        "title": "Overview",
+        "description": "Live telemetry, system health, and quick status.",
+        "actions": [
+            {"label": "Run Kanama Doctor", "cmd": ["kanama-doctor", "--json"]},
+            {"label": "Open Task & Resource Studio", "cmd": ["kanama-monitor", "gui"]},
+            {"label": "Open Spatial Hub", "cmd": ["kanama-hub"]},
+        ],
+    },
+    {
+        "id": "appearance",
+        "title": "Aura UI & Multitasking",
+        "description": "Themes, layouts, Dynamic Island, SnapZones, Canvas, and Clipboard.",
+        "actions": [
+            {"label": "Aura Glass Dark", "cmd": ["kanama-layout", "theme", "aura-dark"]},
+            {"label": "Aura Glass Light", "cmd": ["kanama-layout", "theme", "aura-light"]},
+            {"label": "Midnight OLED", "cmd": ["kanama-layout", "theme", "midnight-oled"]},
+            {"label": "Dock Layout", "cmd": ["kanama-layout", "layout", "dock"]},
+            {"label": "Ultrawide Layout", "cmd": ["kanama-layout", "layout", "ultrawide"]},
+            {"label": "Open Magnetic SnapZones", "cmd": ["kanama-snapzones", "gui"]},
+            {"label": "Open Workspace Canvas", "cmd": ["kanama-canvas", "gui"]},
+            {"label": "Open Clipboard Vault", "cmd": ["kanama-clip", "gui"]},
+        ],
+    },
+    {
+        "id": "ai",
+        "title": "AI, Search & Voice",
+        "description": "Offline Copilot, Private RAG, Automation, Voice, and Live Captions.",
+        "actions": [
+            {"label": "Copilot Model Info", "cmd": ["kanama-ai", "model-info"]},
+            {"label": "Rebuild FTS5 & RAG Index", "cmd": ["kanama-search", "index"]},
+            {"label": "List Automation Rules", "cmd": ["kanama-automate", "list"]},
+            {"label": "Open Live Captions", "cmd": ["kanama-captions", "gui"]},
+        ],
+    },
+    {
+        "id": "security",
+        "title": "Security & Privacy",
+        "description": "12-Point Shield Audit, NetGuard, USBGuard, Encrypted Vault, and Sandbox.",
+        "actions": [
+            {"label": "Run 12-Point Shield Audit", "cmd": ["kanama-shield", "audit"]},
+            {"label": "Enable Travel Lockdown", "cmd": ["kanama-shield", "profile", "lockdown"]},
+            {"label": "Standard Shield Profile", "cmd": ["kanama-shield", "profile", "standard"]},
+            {"label": "Enable NetGuard Blocking", "cmd": ["kanama-netguard", "enable"]},
+            {"label": "Open Encrypted Vault", "cmd": ["kanama-vault", "gui"]},
+        ],
+    },
+    {
+        "id": "system",
+        "title": "Recovery, Power & Updates",
+        "description": "TimeVault snapshots, unified updater, battery cap, and self-healing.",
+        "actions": [
+            {"label": "Open TimeVault Timeline", "cmd": ["kanama-timevault", "gui"]},
+            {"label": "Open Update & App Center", "cmd": ["kanama-updater", "gui"]},
+            {"label": "Cap Battery Charge at 80%", "cmd": ["kanama-power", "limit", "80"]},
+            {"label": "Auto-Heal System (--fix)", "cmd": ["kanama-doctor", "--fix"]},
+        ],
+    },
+    {
+        "id": "continuity",
+        "title": "Continuity, Media & Gaming",
+        "description": "Kanama Drop, Android mirroring, Capture Studio, Converter, and GameBoost.",
+        "actions": [
+            {"label": "Start Kanama Drop Server", "cmd": ["kanama-drop", "serve"]},
+            {"label": "Mirror Android (scrcpy)", "cmd": ["kanama-drop", "mirror"]},
+            {"label": "Open Capture Studio", "cmd": ["kanama-capture", "gui"]},
+            {"label": "Open QuickLook & Converter", "cmd": ["kanama-convert", "gui"]},
+            {"label": "Enable GameBoost", "cmd": ["kanama-gaming", "boost", "on"]},
+        ],
+    },
+]
+
+
+def collect_control_summary() -> dict[str, Any]:
+    """Assemble live system summary for Control Center."""
+    d_res = daemon_request("telemetry.get", timeout=0.25)
+    telemetry = d_res.get("telemetry") if d_res.get("ok") else collect_snapshot(top_n=5)
+    appearance = load_json(user_config_dir() / "appearance.json", default={"layout": "dock", "theme": "aura-dark"})
+    mode = load_json(Path.home() / ".config" / "kanama-mode.json", default={"mode": "balanced"})
+
+    return {
+        "brand": "Kanama OS",
+        "title": "Kanama Control Center",
+        "sections": [s["id"] for s in SECTIONS],
+        "appearance": appearance,
+        "mode": mode,
+        "telemetry": {
+            "memory": telemetry.get("memory", {}),
+            "disk_usage": telemetry.get("disk_usage", {}),
+            "batteries": telemetry.get("batteries", []),
+        },
+    }
+
+
+def launch_gui(initial_section: str = "overview") -> int:
+    try:
+        from PyQt6.QtWidgets import (  # type: ignore[import-not-found]
+            QApplication,
+            QHBoxLayout,
+            QLabel,
+            QListWidget,
+            QMainWindow,
+            QPushButton,
+            QStackedWidget,
+            QTextEdit,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        print(json.dumps(collect_control_summary(), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    tokens = load_json(user_config_dir() / "aura-tokens.json", default={})
+    bg = tokens.get("bg_primary", "#0B1020") if isinstance(tokens, dict) else "#0B1020"
+    fg = tokens.get("text_primary", "#F8FAFC") if isinstance(tokens, dict) else "#F8FAFC"
+
+    win = QMainWindow()
+    win.setWindowTitle("Kanama OS — Control Center")
+    win.resize(960, 620)
+    win.setStyleSheet(f"background: {bg}; color: {fg};")
+
+    central = QWidget()
+    win.setCentralWidget(central)
+    root = QHBoxLayout(central)
+    root.setContentsMargins(16, 16, 16, 16)
+    root.setSpacing(16)
+
+    sidebar = QListWidget()
+    sidebar.setFixedWidth(220)
+    stack = QStackedWidget()
+    output_log = QTextEdit()
+    output_log.setReadOnly(True)
+    output_log.setMaximumHeight(150)
+
+    for sec in SECTIONS:
+        sidebar.addItem(sec["title"])
+        page = QWidget()
+        p_layout = QVBoxLayout(page)
+        hdr = QLabel(sec["title"])
+        hdr.setStyleSheet("font-size: 20px; font-weight: 700;")
+        desc = QLabel(sec["description"])
+        p_layout.addWidget(hdr)
+        p_layout.addWidget(desc)
+
+        for act in sec["actions"]:
+            btn = QPushButton(act["label"])
+            btn.setMinimumHeight(36)
+
+            def _run_action(_checked: bool = False, cmd: list[str] = act["cmd"]) -> None:
+                if cmd[-1] == "gui" or cmd[0] in ("kanama-hub",):
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    output_log.setPlainText(f"Launched: {' '.join(cmd)}")
+                else:
+                    res = run_cmd(cmd, timeout=15.0)
+                    output_log.setPlainText(res.output or f"Executed {' '.join(cmd)} (rc={res.returncode})")
+
+            btn.clicked.connect(_run_action)
+            p_layout.addWidget(btn)
+        p_layout.addStretch()
+        stack.addWidget(page)
+
+    right_col = QVBoxLayout()
+    title_lbl = QLabel("Kanama OS — Control Center")
+    title_lbl.setStyleSheet("font-size: 22px; font-weight: 700;")
+    right_col.addWidget(title_lbl)
+    right_col.addWidget(stack)
+    right_col.addWidget(output_log)
+
+    root.addWidget(sidebar)
+    root.addLayout(right_col)
+
+    sidebar.currentRowChanged.connect(stack.setCurrentIndex)
+    start_idx = next((i for i, s in enumerate(SECTIONS) if s["id"] == initial_section), 0)
+    sidebar.setCurrentRow(start_idx)
+
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Unified Control Center.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("status", help="Show Control Center system summary")
+    sub.add_parser("sections", help="List Control Center sidebar sections")
+
+    p_gui = sub.add_parser("gui", help="Open Control Center GUI")
+    p_gui.add_argument("--section", default="overview")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "gui"
+
+    if cmd == "status":
+        print(json.dumps(collect_control_summary(), indent=2))
+        return 0
+    if cmd == "sections":
+        print(json.dumps({"sections": SECTIONS}, indent=2))
+        return 0
+
+    return launch_gui(initial_section=getattr(args, "section", "overview"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

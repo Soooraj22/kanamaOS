@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Kanama Layout & Aura UI Theme Manager: 1-click layouts, Aura themes, and wallpaper-reactive accents."""
+
+from __future__ import annotations
+
+import argparse
+import colorsys
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    KanamaConfig,
+    run_cmd,
+    save_json_atomic,
+    user_config_dir,
+    which_any,
+)
+
+LAYOUTS = {
+    "dock": {
+        "label": "Dock",
+        "plasma_js": (
+            "panels().forEach(p => { p.floating = true; p.alignment = 'center'; "
+            "p.lengthMode = 'fit'; });"
+        ),
+        "snap_default": "50_50",
+    },
+    "classic": {
+        "label": "Classic",
+        "plasma_js": (
+            "panels().forEach(p => { p.floating = false; p.alignment = 'center'; "
+            "p.lengthMode = 'fill'; });"
+        ),
+        "snap_default": "50_50",
+    },
+    "ultrawide": {
+        "label": "Ultrawide",
+        "plasma_js": (
+            "panels().forEach(p => { p.floating = true; p.alignment = 'center'; "
+            "p.lengthMode = 'fit'; p.maximumLength = 1280; });"
+        ),
+        "snap_default": "ultrawide_25_50_25",
+    },
+}
+
+AURA_THEMES: dict[str, dict[str, Any]] = {
+    "aura-dark": {
+        "label": "Aura Glass Dark",
+        "mode": "dark",
+        "kde_scheme": "BreezeDark",
+        "bg_primary": "#0B1020",
+        "bg_glass": "rgba(18, 24, 42, 0.72)",
+        "border_glass": "rgba(255, 255, 255, 0.14)",
+        "text_primary": "#F8FAFC",
+        "text_secondary": "#94A3B8",
+        "accent": "#60A5FA",
+        "blur_radius": 28,
+    },
+    "aura-light": {
+        "label": "Aura Glass Light",
+        "mode": "light",
+        "kde_scheme": "BreezeLight",
+        "bg_primary": "#F4F7FB",
+        "bg_glass": "rgba(255, 255, 255, 0.78)",
+        "border_glass": "rgba(15, 23, 42, 0.12)",
+        "text_primary": "#0F172A",
+        "text_secondary": "#475569",
+        "accent": "#2563EB",
+        "blur_radius": 24,
+    },
+    "midnight-oled": {
+        "label": "Midnight OLED",
+        "mode": "dark",
+        "kde_scheme": "BreezeDark",
+        "bg_primary": "#000000",
+        "bg_glass": "rgba(8, 10, 16, 0.88)",
+        "border_glass": "rgba(255, 255, 255, 0.10)",
+        "text_primary": "#FFFFFF",
+        "text_secondary": "#9CA3AF",
+        "accent": "#38BDF8",
+        "blur_radius": 20,
+    },
+}
+
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def config_store() -> KanamaConfig:
+    return KanamaConfig(
+        user_config_dir() / "appearance.json",
+        defaults={
+            "layout": "dock",
+            "theme": "aura-dark",
+            "accent": AURA_THEMES["aura-dark"]["accent"],
+            "wallpaper_reactive": True,
+            "wallpaper_path": "/usr/share/backgrounds/kanama/kanama-dark.png",
+        },
+    )
+
+
+def tokens_path() -> Path:
+    return user_config_dir() / "aura-tokens.json"
+
+
+def _rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
+
+
+def _vibrant_accent_from_rgb(r: int, g: int, b: int, *, dark_mode: bool) -> str:
+    h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    s = max(0.55, min(0.85, s if s > 0.15 else 0.65))
+    v = 0.92 if dark_mode else 0.72
+    nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
+    return _rgb_to_hex(int(nr * 255), int(ng * 255), int(nb * 255))
+
+
+def extract_dominant_accent(image_path: Path, *, dark_mode: bool = True) -> str:
+    """Extract a vibrant wallpaper-reactive accent color (Pillow with pure-Python fallback)."""
+    default_hex = "#60A5FA" if dark_mode else "#2563EB"
+    if not image_path.is_file():
+        return default_hex
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(image_path) as img:
+            thumb = img.convert("RGB").resize((32, 32))
+            pixels = list(thumb.getdata())
+            best_rgb = (96, 165, 250)
+            best_score = -1.0
+            for r, g, b in pixels:
+                _, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+                score = s * (1.0 - abs(v - 0.65))
+                if score > best_score:
+                    best_score = score
+                    best_rgb = (r, g, b)
+            return _vibrant_accent_from_rgb(*best_rgb, dark_mode=dark_mode)
+    except Exception:
+        # Pure-Python deterministic color sampling from image bytes
+        try:
+            data = image_path.read_bytes()[:4096]
+            if len(data) >= 3:
+                r = sum(data[0::3]) % 256
+                g = sum(data[1::3]) % 256
+                b = sum(data[2::3]) % 256
+                return _vibrant_accent_from_rgb(r, g, b, dark_mode=dark_mode)
+        except OSError:
+            pass
+    return default_hex
+
+
+def write_aura_tokens(
+    theme_id: str,
+    *,
+    accent: str | None = None,
+    layout: str = "dock",
+) -> dict[str, Any]:
+    theme = dict(AURA_THEMES[theme_id])
+    if accent and _HEX_RE.match(accent):
+        theme["accent"] = accent.upper()
+    theme["theme_id"] = theme_id
+    theme["layout"] = layout
+    save_json_atomic(tokens_path(), theme)
+    return theme
+
+
+def apply_layout(layout_id: str) -> dict[str, Any]:
+    if layout_id not in LAYOUTS:
+        raise ValueError(f"Unknown layout: {layout_id}")
+    cfg = config_store()
+    cfg.set("layout", layout_id)
+    theme_id = str(cfg.get("theme", "aura-dark"))
+    accent = str(cfg.get("accent", AURA_THEMES[theme_id]["accent"]))
+    write_aura_tokens(theme_id, accent=accent, layout=layout_id)
+
+    applied_plasma = False
+    detail = "saved (no active Plasma session)"
+    qdbus = which_any("qdbus6", "qdbus")
+    if qdbus:
+        res = run_cmd(
+            [
+                qdbus,
+                "org.kde.plasmashell",
+                "/PlasmaShell",
+                "org.kde.PlasmaShell.evaluateScript",
+                LAYOUTS[layout_id]["plasma_js"],
+            ],
+            timeout=5.0,
+        )
+        applied_plasma = res.ok
+        detail = "applied via PlasmaShell" if res.ok else res.output
+
+    return {
+        "layout": layout_id,
+        "plasma_applied": applied_plasma,
+        "detail": detail,
+        "snap_default": LAYOUTS[layout_id]["snap_default"],
+    }
+
+
+def apply_theme(
+    theme_id: str,
+    *,
+    accent: str | None = None,
+    wallpaper_path: Path | None = None,
+) -> dict[str, Any]:
+    if theme_id not in AURA_THEMES:
+        raise ValueError(f"Unknown theme: {theme_id}")
+    cfg = config_store()
+    dark_mode = AURA_THEMES[theme_id]["mode"] == "dark"
+
+    chosen_accent = accent
+    if chosen_accent is None and wallpaper_path is not None:
+        chosen_accent = extract_dominant_accent(wallpaper_path, dark_mode=dark_mode)
+    if chosen_accent is None:
+        chosen_accent = AURA_THEMES[theme_id]["accent"]
+    if not _HEX_RE.match(chosen_accent):
+        raise ValueError(f"Invalid hex accent: {chosen_accent}")
+
+    cfg.update(
+        {
+            "theme": theme_id,
+            "accent": chosen_accent.upper(),
+            "wallpaper_path": str(wallpaper_path) if wallpaper_path else cfg.get("wallpaper_path"),
+        }
+    )
+    tokens = write_aura_tokens(
+        theme_id,
+        accent=chosen_accent,
+        layout=str(cfg.get("layout", "dock")),
+    )
+
+    kde_applied = False
+    apply_scheme = which_any("plasma-apply-colorscheme")
+    if apply_scheme:
+        res = run_cmd([apply_scheme, AURA_THEMES[theme_id]["kde_scheme"]], timeout=5.0)
+        kde_applied = res.ok
+
+    return {
+        "theme": theme_id,
+        "accent": tokens["accent"],
+        "kde_applied": kde_applied,
+        "tokens": tokens,
+    }
+
+
+def get_status() -> dict[str, Any]:
+    cfg = config_store()
+    data = cfg.as_dict()
+    theme_id = str(data.get("theme", "aura-dark"))
+    if theme_id not in AURA_THEMES:
+        theme_id = "aura-dark"
+    data["tokens_file"] = str(tokens_path())
+    data["available_layouts"] = list(LAYOUTS.keys())
+    data["available_themes"] = list(AURA_THEMES.keys())
+    return data
+
+
+def main() -> int:
+    # Support legacy positional call: kanama-layout [dock|classic|ultrawide]
+    if len(sys.argv) == 2 and sys.argv[1] in LAYOUTS:
+        res = apply_layout(sys.argv[1])
+        print(f"Applied Kanama layout: {res['layout']} ({res['detail']})")
+        return 0
+
+    parser = argparse.ArgumentParser(description="Kanama OS Layout & Aura Theme Manager.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_layout = sub.add_parser("layout", help="Switch desktop panel layout")
+    p_layout.add_argument("name", choices=list(LAYOUTS.keys()))
+    p_layout.add_argument("--json", action="store_true")
+
+    p_theme = sub.add_parser("theme", help="Switch Aura UI theme")
+    p_theme.add_argument("name", choices=list(AURA_THEMES.keys()))
+    p_theme.add_argument("--accent", default=None, help="Custom #RRGGBB accent color")
+    p_theme.add_argument("--from-wallpaper", default=None, help="Extract accent from wallpaper")
+    p_theme.add_argument("--json", action="store_true")
+
+    p_accent = sub.add_parser("accent", help="Set or auto-extract wallpaper-reactive accent")
+    p_accent.add_argument("value", help="#RRGGBB hex color or 'auto'")
+    p_accent.add_argument("--wallpaper", default=None)
+    p_accent.add_argument("--json", action="store_true")
+
+    p_status = sub.add_parser("status", help="Show current layout and Aura theme")
+    p_status.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "layout":
+        res = apply_layout(args.name)
+        print(json.dumps(res, indent=2) if args.json else f"Applied Kanama layout: {res['layout']}")
+        return 0
+
+    if cmd == "theme":
+        wp = Path(args.from_wallpaper) if args.from_wallpaper else None
+        res = apply_theme(args.name, accent=args.accent, wallpaper_path=wp)
+        print(json.dumps(res, indent=2) if args.json else f"Applied Kanama theme: {res['theme']} ({res['accent']})")
+        return 0
+
+    if cmd == "accent":
+        cfg = config_store()
+        theme_id = str(cfg.get("theme", "aura-dark"))
+        if args.value.lower() == "auto":
+            wp = Path(args.wallpaper or str(cfg.get("wallpaper_path", "")))
+            res = apply_theme(theme_id, wallpaper_path=wp)
+        else:
+            res = apply_theme(theme_id, accent=args.value)
+        print(json.dumps(res, indent=2) if args.json else f"Applied Kanama accent: {res['accent']}")
+        return 0
+
+    status = get_status()
+    print(json.dumps(status, indent=2) if getattr(args, "json", False) else f"Layout: {status['layout']} | Theme: {status['theme']} | Accent: {status['accent']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

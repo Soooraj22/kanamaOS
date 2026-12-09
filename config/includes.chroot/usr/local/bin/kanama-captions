@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Kanama Captions: real-time offline system/meeting captions via PipeWire + whisper.cpp."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    load_json,
+    run_cmd,
+    save_json_atomic,
+    user_cache_dir,
+    user_data_dir,
+    which_any,
+)
+
+
+def live_file() -> Path:
+    return user_cache_dir() / "captions-live.json"
+
+
+def _load_live() -> dict[str, Any]:
+    data = load_json(live_file(), default={"active": False, "pid": 0, "source": "monitor", "lines": []})
+    return data if isinstance(data, dict) else {"active": False, "pid": 0, "source": "monitor", "lines": []}
+
+
+def append_caption(text: str, *, start_s: float | None = None, duration_s: float = 2.5) -> dict[str, Any]:
+    cleaned = text.strip()
+    if not cleaned:
+        return {}
+    state = _load_live()
+    lines = list(state.get("lines", []))
+    ts = round(start_s if start_s is not None else time.time(), 3)
+    entry = {"ts": ts, "duration_s": duration_s, "text": cleaned}
+    lines.append(entry)
+    state["lines"] = lines[-100:]
+    save_json_atomic(live_file(), state)
+    return entry
+
+
+def transcribe_chunk(wav_path: Path, *, model_path: Path | None = None) -> str:
+    """Transcribe a short audio chunk offline with whisper.cpp."""
+    if not wav_path.is_file():
+        return ""
+    whisper = which_any("whisper-cli", "whisper.cpp", "whisper")
+    model = model_path or (user_data_dir("models") / "ggml-base.en.bin")
+    if not whisper or not model.is_file():
+        return ""
+    res = run_cmd([whisper, "-m", str(model), "-f", str(wav_path), "-nt"], timeout=10.0)
+    if not res.ok:
+        return ""
+    return " ".join(line.strip() for line in res.stdout.splitlines() if line.strip())
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hrs, rem = divmod(ms_total, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+def export_srt(output_path: Path) -> dict[str, Any]:
+    """Export captured live captions to an .srt subtitle file."""
+    state = _load_live()
+    lines = state.get("lines", [])
+    if not lines:
+        output_path.write_text("", encoding="utf-8")
+        return {"ok": True, "count": 0, "output": str(output_path)}
+
+    base_ts = float(lines[0].get("ts", 0.0))
+    blocks: list[str] = []
+    for idx, entry in enumerate(lines, start=1):
+        rel_start = max(0.0, float(entry.get("ts", base_ts)) - base_ts)
+        rel_end = rel_start + float(entry.get("duration_s", 2.5))
+        blocks.append(
+            f"{idx}\n{format_srt_timestamp(rel_start)} --> {format_srt_timestamp(rel_end)}\n{entry['text']}\n"
+        )
+    output_path.write_text("\n".join(blocks), encoding="utf-8")
+    return {"ok": True, "count": len(blocks), "output": str(output_path)}
+
+
+def start_session(*, source: str = "monitor") -> dict[str, Any]:
+    state = _load_live()
+    state.update({"active": True, "pid": os.getpid(), "source": source})
+    save_json_atomic(live_file(), state)
+    return state
+
+
+def stop_session() -> dict[str, Any]:
+    state = _load_live()
+    pid = int(state.get("pid", 0))
+    if pid > 0 and pid != os.getpid():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    state["active"] = False
+    state["pid"] = 0
+    save_json_atomic(live_file(), state)
+    return state
+
+
+def launch_gui() -> int:
+    try:
+        from PyQt6.QtCore import Qt, QTimer  # type: ignore[import-not-found]
+        from PyQt6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget  # type: ignore[import-not-found]
+    except ImportError:
+        print(json.dumps(_load_live(), indent=2))
+        return 0
+
+    app = QApplication(sys.argv)
+    win = QWidget()
+    win.setWindowFlags(
+        Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.WindowStaysOnTopHint
+        | Qt.WindowType.WindowTransparentForInput
+        | Qt.WindowType.Tool
+    )
+    screen = app.primaryScreen().availableGeometry()
+    win.setGeometry(screen.x() + (screen.width() - 720) // 2, screen.y() + screen.height() - 110, 720, 76)
+
+    layout = QVBoxLayout(win)
+    lbl = QLabel("Kanama Live Captions ready…")
+    lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    lbl.setStyleSheet(
+        "background: rgba(10, 14, 24, 0.85); color: #F8FAFC; "
+        "font-size: 16px; padding: 10px 18px; border-radius: 14px;"
+    )
+    layout.addWidget(lbl)
+
+    def _refresh() -> None:
+        lines = _load_live().get("lines", [])
+        if lines:
+            lbl.setText("\n".join(e["text"] for e in lines[-2:]))
+
+    timer = QTimer(win)
+    timer.timeout.connect(_refresh)
+    timer.start(400)
+
+    win.show()
+    return app.exec()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS Real-Time Offline Live Captions.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_start = sub.add_parser("start", help="Start live caption session")
+    p_start.add_argument("--source", choices=["monitor", "mic"], default="monitor")
+
+    sub.add_parser("stop", help="Stop live caption session")
+    sub.add_parser("status", help="Show live caption buffer")
+
+    p_exp = sub.add_parser("export-srt", help="Export captions to SRT")
+    p_exp.add_argument("output")
+
+    sub.add_parser("gui", help="Open floating caption bar")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "gui":
+        return launch_gui()
+    if cmd == "start":
+        print(json.dumps(start_session(source=args.source), indent=2))
+        return 0
+    if cmd == "stop":
+        print(json.dumps(stop_session(), indent=2))
+        return 0
+    if cmd == "export-srt":
+        print(json.dumps(export_srt(Path(args.output)), indent=2))
+        return 0
+
+    print(json.dumps(_load_live(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

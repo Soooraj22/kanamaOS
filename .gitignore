@@ -1,9 +1,9 @@
 # live-build working directories and outputs
-.build/
-binary/
-cache/
-chroot/
-local/
+/.build/
+/binary/
+/cache/
+/chroot/
+/local/
 *.iso
 *.iso.zsync
 *.contents

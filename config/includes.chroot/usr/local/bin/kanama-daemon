@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""Kanama Daemon: pre-warmed resident IPC service for zero-lag desktop UX."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib" / "kanama"
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from kanama_core import (  # noqa: E402
+    collect_snapshot,
+    daemon_request,
+    default_socket_path,
+    ensure_dir,
+    load_json,
+    save_json_atomic,
+    user_cache_dir,
+)
+
+DEFAULT_APP_DIRS = (
+    Path("/usr/share/applications"),
+    Path("/usr/local/share/applications"),
+    Path.home() / ".local" / "share" / "applications",
+    Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+    Path("/var/lib/flatpak/exports/share/applications"),
+)
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+
+def parse_desktop_file(path: Path) -> dict[str, Any] | None:
+    """Parse key fields from a .desktop entry without external dependencies."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    in_entry = False
+    fields: dict[str, str] = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            in_entry = stripped == "[Desktop Entry]"
+            continue
+        if not in_entry or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        if "[" in key:
+            continue
+        fields.setdefault(key, val.strip())
+
+    if fields.get("NoDisplay", "").lower() == "true":
+        return None
+    if fields.get("Hidden", "").lower() == "true":
+        return None
+    name = fields.get("Name", "").strip()
+    if not name:
+        return None
+    return {
+        "id": path.stem,
+        "name": name,
+        "comment": fields.get("Comment", ""),
+        "exec": fields.get("Exec", ""),
+        "icon": fields.get("Icon", ""),
+        "categories": fields.get("Categories", ""),
+        "keywords": fields.get("Keywords", ""),
+        "path": str(path),
+    }
+
+
+def scan_desktop_apps(app_dirs: tuple[Path, ...] = DEFAULT_APP_DIRS) -> list[dict[str, Any]]:
+    """Scan standard application directories for visible .desktop entries."""
+    seen: dict[str, dict[str, Any]] = {}
+    for directory in app_dirs:
+        if not directory.is_dir():
+            continue
+        try:
+            entries = sorted(directory.glob("*.desktop"))
+        except OSError:
+            continue
+        for entry in entries:
+            parsed = parse_desktop_file(entry)
+            if parsed:
+                seen[parsed["id"]] = parsed
+    return sorted(seen.values(), key=lambda a: a["name"].lower())
+
+
+class ClipboardRingBuffer:
+    """Bounded in-memory + atomic JSON persisted clipboard history."""
+
+    def __init__(self, path: Path, max_items: int = 200) -> None:
+        self.path = path
+        self.max_items = max_items
+        self._lock = threading.RLock()
+        loaded = load_json(path, default=[])
+        self._items: list[dict[str, Any]] = loaded if isinstance(loaded, list) else []
+
+    @staticmethod
+    def _classify(text: str, kind: str | None) -> str:
+        if kind:
+            return kind
+        stripped = text.strip()
+        if _HEX_COLOR_RE.match(stripped):
+            return "color"
+        if stripped.startswith("/") and len(stripped) < 512 and "\n" not in stripped:
+            return "path"
+        return "text"
+
+    def add(
+        self,
+        content: str,
+        *,
+        kind: str | None = None,
+        source: str = "clipboard",
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        if not content:
+            return {}
+        digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:16]
+        now = round(time.time(), 3)
+        with self._lock:
+            existing_pinned = pinned
+            kept: list[dict[str, Any]] = []
+            for item in self._items:
+                if item.get("id") == digest:
+                    existing_pinned = bool(item.get("pinned")) or pinned
+                    continue
+                kept.append(item)
+
+            entry = {
+                "id": digest,
+                "content": content,
+                "kind": self._classify(content, kind),
+                "source": source,
+                "pinned": existing_pinned,
+                "timestamp": now,
+            }
+            self._items = [entry, *kept]
+            self._trim_locked()
+            self._persist_locked()
+            return dict(entry)
+
+    def _trim_locked(self) -> None:
+        if len(self._items) <= self.max_items:
+            return
+        pinned = [i for i in self._items if i.get("pinned")]
+        unpinned = [i for i in self._items if not i.get("pinned")]
+        allow_unpinned = max(0, self.max_items - len(pinned))
+        combined = pinned + unpinned[:allow_unpinned]
+        combined.sort(key=lambda i: float(i.get("timestamp", 0.0)), reverse=True)
+        self._items = combined
+
+    def _persist_locked(self) -> None:
+        save_json_atomic(self.path, self._items)
+
+    def list(self, *, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        q = query.strip().lower()
+        with self._lock:
+            items = self._items
+            if q:
+                items = [
+                    i
+                    for i in items
+                    if q in str(i.get("content", "")).lower() or q in str(i.get("kind", "")).lower()
+                ]
+            pinned = [i for i in items if i.get("pinned")]
+            unpinned = [i for i in items if not i.get("pinned")]
+            ordered = pinned + unpinned
+            return [dict(i) for i in ordered[: max(0, limit)]]
+
+    def pin(self, item_id: str, pinned: bool = True) -> bool:
+        with self._lock:
+            for item in self._items:
+                if item.get("id") == item_id:
+                    item["pinned"] = pinned
+                    self._persist_locked()
+                    return True
+            return False
+
+    def remove(self, item_id: str) -> bool:
+        with self._lock:
+            before = len(self._items)
+            self._items = [i for i in self._items if i.get("id") != item_id]
+            if len(self._items) != before:
+                self._persist_locked()
+                return True
+            return False
+
+    def clear(self, *, keep_pinned: bool = True) -> int:
+        with self._lock:
+            before = len(self._items)
+            self._items = [i for i in self._items if i.get("pinned")] if keep_pinned else []
+            self._persist_locked()
+            return before - len(self._items)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
+class HotSearchIndex:
+    """Pre-warmed SQLite FTS5 search connection kept open in RAM."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        ensure_dir(db_path.parent)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS search_meta (
+                    path TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    mtime REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+                    title,
+                    path,
+                    kind,
+                    body,
+                    tokenize='unicode61'
+                )
+                """
+            )
+            self._conn.commit()
+
+    def upsert(self, path: str, title: str, kind: str, body: str = "", mtime: float = 0.0) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM search_fts WHERE path = ?", (path,))
+            self._conn.execute(
+                "INSERT INTO search_fts (title, path, kind, body) VALUES (?, ?, ?, ?)",
+                (title, path, kind, body),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO search_meta (path, title, kind, mtime)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    title=excluded.title,
+                    kind=excluded.kind,
+                    mtime=excluded.mtime
+                """,
+                (path, title, kind, mtime),
+            )
+            self._conn.commit()
+
+    def query(self, text: str, *, limit: int = 20, kind: str | None = None) -> list[dict[str, Any]]:
+        tokens = [re.sub(r"[^\w.-]", "", t) for t in text.strip().split()]
+        tokens = [t for t in tokens if t]
+        if not tokens:
+            return []
+        fts_query = " AND ".join(f"{t}*" for t in tokens)
+        with self._lock:
+            if kind:
+                rows = self._conn.execute(
+                    """
+                    SELECT title, path, kind, bm25(search_fts) AS rank
+                    FROM search_fts
+                    WHERE search_fts MATCH ? AND kind = ?
+                    ORDER BY rank
+                    LIMIT ?
+                    """,
+                    (fts_query, kind, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT title, path, kind, bm25(search_fts) AS rank
+                    FROM search_fts
+                    WHERE search_fts MATCH ?
+                    ORDER BY rank
+                    LIMIT ?
+                    """,
+                    (fts_query, limit),
+                ).fetchall()
+        return [
+            {
+                "title": row["title"],
+                "path": row["path"],
+                "kind": row["kind"],
+                "score": round(-float(row["rank"]), 4),
+            }
+            for row in rows
+        ]
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM search_meta").fetchone()
+            return {"indexed_items": int(row["cnt"]) if row else 0}
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+class KanamaDaemonState:
+    """In-memory state & RPC dispatcher for kanama-daemon."""
+
+    def __init__(
+        self,
+        *,
+        cache_dir: Path | None = None,
+        app_dirs: tuple[Path, ...] = DEFAULT_APP_DIRS,
+        telemetry_ttl: float = 1.5,
+    ) -> None:
+        self.cache_dir = ensure_dir(cache_dir or user_cache_dir())
+        self.app_dirs = app_dirs
+        self.telemetry_ttl = telemetry_ttl
+        self.started_at = time.monotonic()
+        self.stop_event = threading.Event()
+
+        self.search = HotSearchIndex(self.cache_dir / "search.db")
+        self.clipboard = ClipboardRingBuffer(self.cache_dir / "clipboard.json")
+
+        self._apps_lock = threading.RLock()
+        self._apps: list[dict[str, Any]] = []
+        self.refresh_apps()
+
+        self._telemetry_lock = threading.RLock()
+        self._telemetry_cache: dict[str, Any] = {}
+        self._telemetry_ts: float = 0.0
+        self._prev_cpu: dict[str, tuple[int, int]] | None = None
+        self.refresh_telemetry(force=True)
+
+        self._snap_zones: dict[str, Any] = {
+            "active_layout": "50_50",
+            "presets": ["50_50", "thirds", "quad_2x2", "ultrawide_25_50_25", "pip"],
+        }
+
+    def refresh_apps(self) -> int:
+        apps = scan_desktop_apps(self.app_dirs)
+        with self._apps_lock:
+            self._apps = apps
+            return len(apps)
+
+    def search_apps(self, query: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        q = query.strip().lower()
+        with self._apps_lock:
+            if not q:
+                return [dict(a) for a in self._apps[:limit]]
+            scored: list[tuple[int, dict[str, Any]]] = []
+            for app in self._apps:
+                name = app["name"].lower()
+                hay = f"{name} {app.get('comment', '')} {app.get('keywords', '')}".lower()
+                if name.startswith(q):
+                    scored.append((3, app))
+                elif q in name:
+                    scored.append((2, app))
+                elif q in hay:
+                    scored.append((1, app))
+            scored.sort(key=lambda item: (-item[0], item[1]["name"].lower()))
+            return [dict(item[1]) for item in scored[:limit]]
+
+    def refresh_telemetry(self, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._telemetry_lock:
+            if not force and self._telemetry_cache and (now - self._telemetry_ts) < self.telemetry_ttl:
+                return dict(self._telemetry_cache)
+            snap = collect_snapshot(prev_cpu=self._prev_cpu, top_n=8)
+            self._prev_cpu = snap.pop("cpu_raw", None)
+            self._telemetry_cache = snap
+            self._telemetry_ts = now
+            return dict(snap)
+
+    def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
+        started = time.perf_counter()
+        method = str(req.get("method", "")).strip()
+        params = req.get("params")
+        if not isinstance(params, dict):
+            params = {}
+
+        try:
+            data = self._dispatch(method, params)
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            return {"ok": True, "latency_ms": latency_ms, **data}
+        except Exception as exc:  # pragma: no cover - defensive RPC boundary
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            return {"ok": False, "error": str(exc), "latency_ms": latency_ms}
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "ping":
+            return {"pong": True, "uptime_s": round(time.monotonic() - self.started_at, 2)}
+
+        if method == "status":
+            with self._apps_lock:
+                apps_count = len(self._apps)
+            return {
+                "uptime_s": round(time.monotonic() - self.started_at, 2),
+                "apps_cached": apps_count,
+                "clipboard_items": self.clipboard.count(),
+                "search": self.search.stats(),
+                "telemetry_age_s": round(time.monotonic() - self._telemetry_ts, 2),
+            }
+
+        if method == "shutdown":
+            self.stop_event.set()
+            return {"stopping": True}
+
+        if method == "apps.list":
+            limit = int(params.get("limit", 50))
+            return {"apps": self.search_apps("", limit=limit)}
+
+        if method == "apps.search":
+            return {
+                "apps": self.search_apps(
+                    str(params.get("query", "")),
+                    limit=int(params.get("limit", 20)),
+                )
+            }
+
+        if method == "apps.refresh":
+            return {"count": self.refresh_apps()}
+
+        if method == "search.query":
+            q = str(params.get("query", ""))
+            limit = int(params.get("limit", 20))
+            kind = params.get("kind")
+            results = self.search.query(q, limit=limit, kind=str(kind) if kind else None)
+            return {"results": results}
+
+        if method == "search.index_item":
+            self.search.upsert(
+                path=str(params["path"]),
+                title=str(params.get("title") or Path(str(params["path"])).name),
+                kind=str(params.get("kind", "file")),
+                body=str(params.get("body", "")),
+                mtime=float(params.get("mtime", 0.0)),
+            )
+            return {"indexed": True}
+
+        if method == "search.stats":
+            return self.search.stats()
+
+        if method == "clip.add":
+            entry = self.clipboard.add(
+                str(params.get("content", "")),
+                kind=params.get("kind"),
+                source=str(params.get("source", "clipboard")),
+                pinned=bool(params.get("pinned", False)),
+            )
+            return {"item": entry}
+
+        if method == "clip.list":
+            items = self.clipboard.list(
+                query=str(params.get("query", "")),
+                limit=int(params.get("limit", 50)),
+            )
+            return {"items": items}
+
+        if method == "clip.pin":
+            ok = self.clipboard.pin(str(params.get("id", "")), bool(params.get("pinned", True)))
+            return {"updated": ok}
+
+        if method == "clip.remove":
+            return {"removed": self.clipboard.remove(str(params.get("id", "")))}
+
+        if method == "clip.clear":
+            removed = self.clipboard.clear(keep_pinned=bool(params.get("keep_pinned", True)))
+            return {"removed": removed}
+
+        if method == "telemetry.get":
+            force = bool(params.get("force", False))
+            return {"telemetry": self.refresh_telemetry(force=force)}
+
+        if method == "snap.get_zones":
+            return dict(self._snap_zones)
+
+        if method == "snap.set_active":
+            layout = str(params.get("layout", "50_50"))
+            self._snap_zones["active_layout"] = layout
+            return dict(self._snap_zones)
+
+        raise ValueError(f"unknown method: {method}")
+
+    def close(self) -> None:
+        self.search.close()
+
+
+def _bind_server_socket(target: str | Path) -> tuple[socket.socket, str]:
+    target_str = str(target)
+    if target_str.startswith("tcp://"):
+        host_port = target_str[len("tcp://") :]
+        host, port_str = host_port.rsplit(":", 1)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, int(port_str)))
+        srv.listen(64)
+        bound_host, bound_port = srv.getsockname()
+        return srv, f"tcp://{bound_host}:{bound_port}"
+
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        raise OSError("AF_UNIX sockets are not supported on this platform")
+    sock_path = Path(target_str)
+    ensure_dir(sock_path.parent)
+    if sock_path.exists():
+        sock_path.unlink()
+    srv = socket.socket(af_unix, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    os.chmod(sock_path, 0o600)
+    srv.listen(64)
+    return srv, str(sock_path)
+
+
+def _handle_client(conn: socket.socket, state: KanamaDaemonState) -> None:
+    try:
+        chunks: list[bytes] = []
+        while True:
+            data = conn.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return
+        req = json.loads(raw.splitlines()[0])
+        resp = state.handle_request(req if isinstance(req, dict) else {})
+        conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def serve_daemon(
+    socket_target: str | Path | None = None,
+    *,
+    state: KanamaDaemonState | None = None,
+    ready_callback: Any = None,
+) -> int:
+    """Run the kanama-daemon socket server until stop_event is set."""
+    daemon_state = state or KanamaDaemonState()
+    target = socket_target if socket_target is not None else default_socket_path()
+    srv, bound_label = _bind_server_socket(target)
+    srv.settimeout(0.5)
+
+    def _telemetry_loop() -> None:
+        while not daemon_state.stop_event.wait(daemon_state.telemetry_ttl):
+            daemon_state.refresh_telemetry(force=True)
+
+    bg = threading.Thread(target=_telemetry_loop, name="kanama-telemetry", daemon=True)
+    bg.start()
+
+    if ready_callback is not None:
+        ready_callback(bound_label)
+
+    try:
+        while not daemon_state.stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(
+                target=_handle_client,
+                args=(conn, daemon_state),
+                daemon=True,
+            ).start()
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        if not bound_label.startswith("tcp://"):
+            try:
+                Path(bound_label).unlink(missing_ok=True)
+            except OSError:
+                pass
+        daemon_state.close()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kanama OS pre-warmed resident daemon.")
+    parser.add_argument("--socket", default=None, help="Override daemon socket path or tcp://host:port")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("serve", help="Run the daemon server")
+    sub.add_parser("ping", help="Ping the running daemon")
+    sub.add_parser("status", help="Show warm cache status")
+    sub.add_parser("stop", help="Stop the running daemon")
+
+    call_p = sub.add_parser("call", help="Send a raw RPC method call")
+    call_p.add_argument("method", help="RPC method name")
+    call_p.add_argument("params", nargs="?", default="{}", help="JSON params object")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "serve":
+        state = KanamaDaemonState()
+
+        def _sig_handler(_signum: int, _frame: Any) -> None:
+            state.stop_event.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _sig_handler)
+            except ValueError:
+                pass
+        return serve_daemon(args.socket, state=state)
+
+    if cmd == "ping":
+        res = daemon_request("ping", socket_path=args.socket)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if cmd == "status":
+        res = daemon_request("status", socket_path=args.socket)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if cmd == "stop":
+        res = daemon_request("shutdown", socket_path=args.socket)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if cmd == "call":
+        params = json.loads(args.params)
+        res = daemon_request(args.method, params, socket_path=args.socket)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
