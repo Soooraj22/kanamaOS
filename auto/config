@@ -12,5 +12,4 @@ lb config noauto \
   --iso-application "Kanama OS" \
   --iso-publisher "Kanama OS Project" \
   --iso-volume "KANAMA_OS" \
-  --image-name "kanama-os" \
   "${@}"

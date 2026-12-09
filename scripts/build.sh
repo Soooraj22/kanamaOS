@@ -35,4 +35,4 @@ echo "==> Building Kanama OS ISO..."
 sudo lb build
 
 echo "==> Build complete:"
-ls -lh kanama-os-*.iso 2>/dev/null || true
+ls -lh *.iso 2>/dev/null || true
